@@ -150,6 +150,7 @@ class SemanticChunker:
         min_sentences_per_chunk: int = 2,
         max_sentences_per_chunk: int = 10,
         min_chunk_size: int = 100,
+        device: Optional[str] = None,
         role_file_path: Optional[str] = None,
         enforce_role_boundaries: bool = True,
         role_change_penalty: float = 0.3,
@@ -169,7 +170,7 @@ class SemanticChunker:
         # .to(device) after the fact does NOT update that attribute, causing
         # encode() to silently run on cuda:0 regardless of what .to() was called with.
         # ----------------------------------------------------------------
-        config_device = CHUNKING_CONFIG.get("device", None)
+        config_device = device if device is not None else CHUNKING_CONFIG.get("device", None)
         available = torch.cuda.device_count()
 
         if config_device:

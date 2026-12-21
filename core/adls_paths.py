@@ -134,13 +134,25 @@ def generate_doc_id(source_file_path: str, collection: str) -> str:
 
 
 def doc_id_from_path(adls_path: str) -> str:
-    """Extract doc_id from an ADLS path by parsing the filename stem."""
-    name = Path(adls_path).stem
-    if name.endswith("_all_chunks"):
-        return name[: -len("_all_chunks")]
-    if name.endswith("_done_0"):
-        return name[: -len("_done_0")]
-    return name
+    """Extract doc_id from an ADLS path using the same rules as generate_doc_id."""
+    path_without_ext = adls_path.replace(".json", "")
+    parts = Path(path_without_ext).parts
+    skip = {"raw", "newapp", "input", "data", "app", "processed",
+            "high_court_judgements", "supreme_court_judgements",
+            "central_acts", "state_acts"}
+    relevant = [p for p in parts if p.lower() not in skip]
+    if relevant:
+        tail = relevant[-1]
+        if tail.endswith("_all_chunks"):
+            relevant[-1] = tail[: -len("_all_chunks")]
+        elif tail.endswith("_done_0"):
+            relevant[-1] = tail[: -len("_done_0")]
+    doc_id = "_".join(relevant).replace("-", "_").replace(" ", "_").lower()
+    if len(doc_id) > 200:
+        base = relevant[-1] if relevant else "doc"
+        hash_suffix = hashlib.md5(adls_path.encode()).hexdigest()[:8]
+        doc_id = f"{base}_{hash_suffix}"
+    return doc_id
 
 
 # ---------------------------------------------------------------------------

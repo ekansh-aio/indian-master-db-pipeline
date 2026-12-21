@@ -7,7 +7,7 @@ import logging
 from typing import List, Dict, Optional, Generator, Union
 from pathlib import Path
 from azure.storage.filedatalake import DataLakeServiceClient
-from azure.core.exceptions import AzureError
+from azure.core.exceptions import AzureError, ResourceNotFoundError
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,11 @@ class ADLSFetcher:
             logger.info(f"Found {len(file_paths)} files matching pattern")
             return file_paths
 
+        except ResourceNotFoundError:
+            # A partition that was never written has no directory. That is the
+            # normal first run for a new year/state, not an error.
+            logger.info(f"Path does not exist yet (0 files): {path}")
+            return []
         except AzureError as e:
             logger.error(f"Error listing files: {e}")
             raise
@@ -98,6 +103,10 @@ class ADLSFetcher:
             for p in self.file_system_client.get_paths(path=path, recursive=recursive):
                 if not p.is_directory and p.name.endswith(extension):
                     yield p.name
+        except ResourceNotFoundError:
+            # Partition not written yet (new year/state) — yield nothing.
+            logger.info(f"Path does not exist yet (0 files): {path}")
+            return
         except AzureError as e:
             logger.error(f"Error listing files: {e}")
             raise

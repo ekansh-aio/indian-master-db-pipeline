@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import torch
-from elasticsearch import Elasticsearch
+from elasticsearch import AuthorizationException, Elasticsearch
 from elasticsearch.helpers import bulk as es_bulk
 from sentence_transformers import SentenceTransformer
 
@@ -52,8 +52,14 @@ def build_es_client(timeout: int = 120) -> Elasticsearch:
         else:
             es = Elasticsearch(es_url, request_timeout=timeout)
 
-    if not es.ping():
-        log.error("Cannot connect to Elasticsearch — check ES_URL / credentials")
+    try:
+        es.info()
+    except AuthorizationException:
+        # Signed in, but the key may not read cluster info (index-only keys).
+        # Index permissions are what matter, and are checked when first used.
+        log.info("  key has no cluster-info permission, continuing")
+    except Exception as e:
+        log.error("Cannot connect to Elasticsearch — check ES_URL / credentials: %s", e)
         sys.exit(1)
     log.info("Elasticsearch connected: %s", es_url)
     return es
@@ -123,7 +129,7 @@ def bulk_upload_with_retry(
     max_retries: int = 3,
     retry_delay: float = 2.0,
     id_field: str = "doc_id",
-) -> Tuple[int, int]:
+) -> Tuple[int, int, set]:
     """Bulk upload with exponential-backoff retry. Retries only the failed subset.
 
     Args:
@@ -131,7 +137,8 @@ def bulk_upload_with_retry(
         id_field: Field name to use as ES _id (default: "doc_id").
 
     Returns:
-        (total_ok, total_failed)
+        (total_ok, total_failed, failed_ids) — failed_ids must NOT be recorded as
+        done by the caller, or they are never retried on the next run.
     """
     remaining = list(parent_docs)
     total_ok = 0
@@ -166,17 +173,19 @@ def bulk_upload_with_retry(
             break
 
         remaining = [d for d in remaining if d.get(id_field) in failed_ids]
-        if not remaining:
+        if not remaining or attempt == max_retries - 1:
             break
 
         log.warning("  Retrying %d failed docs (attempt %d/%d)", len(remaining), attempt + 2, max_retries)
         time.sleep(retry_delay * (2 ** attempt))
 
     total_failed = len(remaining)
+    failed_ids = {d.get(id_field) for d in remaining if d.get(id_field)}
     if last_errors and remaining:
-        log.error("  %d docs permanently failed after %d retries", total_failed, max_retries)
+        log.error("  %d docs permanently failed after %d attempts: %s",
+                  total_failed, max_retries, sorted(failed_ids)[:10])
 
-    return total_ok, total_failed
+    return total_ok, total_failed, failed_ids
 
 
 # ---------------------------------------------------------------------------
