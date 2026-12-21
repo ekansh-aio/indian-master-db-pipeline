@@ -132,6 +132,8 @@ Progress is tracked with inventory files in ADLS, so re-running skips completed 
 
 - Progress is saved about every 10 minutes and when a year ends, including a year that fails.
 - A document that cannot be read or chunked is logged and skipped; the rest of its batch continues.
+- When ES is unreachable, restarting or overloaded, the run waits and tries again for up to 30
+  minutes per request (`ES_OUTAGE_SECONDS`, default 1800). This holds for all four collections.
 - Three failed ES batches in a row end that year; the run moves on to the next year.
 - An HC inventory that holds bare file names (from the old pipeline) is rebuilt from a folder
   listing, which takes a while for large years.

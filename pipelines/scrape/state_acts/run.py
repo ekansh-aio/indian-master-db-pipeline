@@ -22,7 +22,7 @@ Usage:
     # Force reprocess:
     python pipelines/scrape/state_acts/run.py --stage process --states karnataka --no-resume
 
-    # Recreate ES index:
+    # Rebuild into a new ES index (the live one is not touched):
     python pipelines/scrape/state_acts/run.py --stage es --all-states --recreate-index
 
 Environment:
@@ -32,7 +32,6 @@ Environment:
 """
 
 import argparse
-import json
 import logging
 import os
 import subprocess
@@ -40,7 +39,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -53,16 +52,10 @@ logging.getLogger("elasticsearch").setLevel(logging.WARNING)
 
 from config import LOGGING_CONFIG, ADLS_CONFIG, validate_config
 from core.adls_fetcher import ADLSFetcher
-from core.elasticsearch_client import (
-    build_es_client, ensure_index, bulk_mget_exists,
-    bulk_upload_with_retry, log_index_stats,
-)
-from core.adls_paths import (
-    COLLECTION_CONFIG, get_processed_root, get_es_index, get_schema_path,
-    get_processed_path, get_es_inventory_path,
-)
-from core.inventory import load_inventory, upload_inventory_es
-from core.progress_tracker import ProgressTracker
+from core.acts_es import report_rebuild, target_index, upload_acts
+from core.elasticsearch_client import build_es_client, es_call
+from core.adls_paths import get_processed_root, get_es_index, get_schema_path
+from core.inventory import upload_inventory_es
 
 COLLECTION = "state_acts"
 log = logging.getLogger(__name__)
@@ -105,8 +98,18 @@ BOOL_FIELDS = ["pdf_exists", "ocr_applied", "_is_translated"]
 
 
 # ---------------------------------------------------------------------------
-# ES upload (reads from ADLS processed/, uploads to ES)
+# ES upload (reads from ADLS processed/, uploads to ES; see core/acts_es.py)
 # ---------------------------------------------------------------------------
+
+def _to_parent(path: str, doc: Dict) -> Dict:
+    """The ES document for one processed/ act."""
+    parent = {k: doc[k] for k in METADATA_FIELDS if k in doc}
+    for bf in BOOL_FIELDS:
+        if isinstance(parent.get(bf), str):
+            parent[bf] = parent[bf].strip().lower() == "true"
+    parent["chunks"] = doc.get("chunks", [])
+    return parent
+
 
 def run_es_stage(
     fetcher: ADLSFetcher,
@@ -116,158 +119,40 @@ def run_es_stage(
 ) -> Dict:
     log.info("=" * 60)
     log.info("STATE ACTS — ES upload stage (%d states)", len(states))
+    if recreate_index and set(ALL_STATES) - set(states):
+        # The new index would lack the other states and must not replace the live one.
+        raise ValueError("--recreate-index needs --all-states")
 
     es = build_es_client()
-    ensure_index(es, INDEX_NAME, SCHEMA_PATH, recreate=recreate_index)
-
-    IO_WORKERS = int(os.getenv("IO_WORKERS", "32"))
-    BUFFER_SIZE = int(os.getenv("PIPELINE_BUFFER_SIZE", "200"))
-
-    total_uploaded = 0
-    total_errors = 0
-    all_stats = []
-
+    index = target_index(es, INDEX_NAME, SCHEMA_PATH, rebuild=recreate_index)
+    uploaded = errors = 0
     for state in states:
-        log.info("-" * 50)
-        log.info("State: %s — ES upload", state)
-        t_start = time.time()
-
-        state_proc_path = f"{ADLS_BASE_PATH}/state={state}"
-        es_inv_path = get_es_inventory_path(COLLECTION, None, state)
-        es_files = load_inventory(fetcher, es_inv_path) if not no_resume else set()
-
-        tracker = ProgressTracker(COLLECTION, f"state={state}", no_resume=no_resume)
-
-        # Build file index for this state
-        file_idx: Dict[str, str] = {}
+        root = f"{ADLS_BASE_PATH}/state={state}"
         try:
-            for fp in fetcher.list_files_iter(path=state_proc_path, pattern="*.json", recursive=True):
-                name = Path(fp).name
-                if not name.endswith("_inventory.json") and not name.endswith("_inventory_es.json"):
-                    file_idx[name] = fp
-        except Exception:
-            log.info("  No processed docs in ADLS for state %s", state)
-            continue
-
-        pending_paths = []
-        for basename, full_path in file_idx.items():
-            doc_id = Path(basename).stem
-            if not no_resume and (doc_id in es_files or tracker.is_done(doc_id)):
-                continue
-            pending_paths.append(full_path)
-
-        if not pending_paths:
-            log.info("  State %s: nothing to upload to ES", state)
-            continue
-
-        log.info("  State %s: %d docs to upload to ES", state, len(pending_paths))
-
-        path_buf: List[str] = []
-        all_new_ids: set = set()
-        state_uploaded = 0
-        state_errors = 0
-
-        for p in pending_paths:
-            path_buf.append(p)
-            if len(path_buf) >= BUFFER_SIZE:
-                ok, errs = _flush_es_batch(path_buf, es, fetcher, tracker, no_resume,
-                                          all_new_ids, IO_WORKERS)
-                total_uploaded += ok
-                total_errors += errs
-                state_uploaded += ok
-                state_errors += errs
-                path_buf = []
-
-        if path_buf:
-            ok, errs = _flush_es_batch(path_buf, es, fetcher, tracker, no_resume,
-                                      all_new_ids, IO_WORKERS)
-            total_uploaded += ok
-            total_errors += errs
-            state_uploaded += ok
-            state_errors += errs
-
-        # Save ES inventory for this state
-        if all_new_ids:
-            merged = es_files | all_new_ids
-            upload_inventory_es(fetcher, COLLECTION, None, merged, state=state)
-
-        elapsed = time.time() - t_start
-        log.info("  State %s ES done — uploaded=%d errors=%d %.0fs",
-                 state, state_uploaded, state_errors, elapsed)
-
-    es.indices.refresh(index=INDEX_NAME)
-    count = es.count(index=INDEX_NAME)["count"]
-    log.info("Total docs in ES index '%s': %d", INDEX_NAME, count)
-
-    return {"uploaded": total_uploaded, "errors": total_errors}
-
-
-def _flush_es_batch(paths, es, fetcher, tracker, no_resume,
-                    all_new_ids, workers):
-    """Upload a batch of docs to ES. Returns (uploaded_ok, upload_errors)."""
-    raw = _read_batch_parallel(fetcher, paths, workers)
-
-    if not no_resume:
-        path_ids = {p: Path(p).stem for p, _ in raw}
-        found = bulk_mget_exists(es, INDEX_NAME, list(path_ids.values()))
-        raw = [(p, d) for p, d in raw if path_ids[p] not in found]
-        if not raw:
-            return (0, 0)
-
-    parent_docs = []
-    for path, doc in raw:
-        try:
-            parent = {k: doc[k] for k in METADATA_FIELDS if k in doc}
-            for bf in BOOL_FIELDS:
-                if bf in parent and isinstance(parent[bf], str):
-                    parent[bf] = parent[bf].strip().lower() == "true"
-            parent["chunks"] = doc.get("chunks", [])
-            if not parent.get("doc_id"):
-                parent["doc_id"] = Path(path).stem
-            parent_docs.append(parent)
+            paths = [fp for fp in fetcher.list_files_iter(
+                         path=root, pattern="*.json", recursive=True)
+                     if not Path(fp).name.startswith("_")]
         except Exception as e:
-            log.warning("  Skipping %s: %s", path, e)
+            log.error("  State %s: cannot list %s: %s", state, root, e)
+            errors += 1
+            continue
+        log.info("  State %s: %d processed docs", state, len(paths))
+        if not paths:
+            continue
+        ok, errs, held = upload_acts(
+            es, index, paths, fetcher, _to_parent, force=no_resume,
+            buffer=int(os.getenv("PIPELINE_BUFFER_SIZE", "200")),
+            workers=int(os.getenv("IO_WORKERS", "32")))
+        uploaded += ok
+        errors += errs
+        if ok and index == INDEX_NAME:   # the inventory describes the live index
+            upload_inventory_es(fetcher, COLLECTION, None, held, state=state)
 
-    if not parent_docs:
-        return (0, 0)
-
-    ok, errs, failed_ids = bulk_upload_with_retry(es, INDEX_NAME, parent_docs)
-
-    # Only docs ES actually accepted may be recorded as done — a doc marked done
-    # after a permanent bulk failure would never be retried.
-    new_ids = {d.get("doc_id", "") for d in parent_docs if d.get("doc_id")}
-    new_ids -= failed_ids
-    tracker.mark_batch_done(new_ids)
-    all_new_ids.update(new_ids)
-
-    return (ok, errs)
-
-
-def _read_batch_parallel(fetcher, paths, workers):
-    results: List[Tuple[str, Dict]] = []
-    lock = threading.Lock()
-    sem = threading.Semaphore(workers)
-
-    def _worker(path):
-        try:
-            doc = fetcher.read_json_file(path)
-            if isinstance(doc, dict) and doc.get("doc_id"):
-                with lock:
-                    results.append((path, doc))
-        except Exception:
-            pass
-        finally:
-            sem.release()
-
-    threads = []
-    for p in paths:
-        sem.acquire()
-        t = threading.Thread(target=_worker, args=(p,), daemon=True)
-        t.start()
-        threads.append(t)
-    for t in threads:
-        t.join()
-    return results
+    es_call("refresh", lambda: es.indices.refresh(index=index))
+    count = es_call("count", lambda: es.count(index=index))["count"]
+    log.info("Total docs in ES index '%s': %d", index, count)
+    report_rebuild(es, INDEX_NAME, index, errors)
+    return {"uploaded": uploaded, "errors": errors, "index": index}
 
 
 # ---------------------------------------------------------------------------
@@ -281,11 +166,12 @@ def run_process_stage(
     no_resume: bool = False,
     no_upload: bool = False,
     no_gpu: bool = False,
-) -> None:
+) -> List[str]:
     """Run process_state_acts.py for each state, distributing across GPUs.
 
     States are assigned round-robin to GPU workers. Each GPU processes
     one state at a time; when it finishes, the next queued state starts.
+    Returns one line per state that failed.
     """
     import subprocess
 
@@ -410,6 +296,7 @@ def run_process_stage(
         log.warning("Errors:")
         for e in errors:
             log.warning("  %s", e)
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +331,8 @@ def main():
     ap.add_argument("--no-upload", action="store_true",
                     help="Process stage: skip ADLS upload (OCR+translate+chunks only)")
     ap.add_argument("--recreate-index", action="store_true",
-                    help="ES stage: drop and recreate index")
+                    help="ES stage: build a new index beside the live one, which is never deleted "
+                         "(needs --all-states)")
     ap.add_argument("--metadata-only", action="store_true",
                     help="Scrape stage: only metadata, skip PDFs")
     args = ap.parse_args()
@@ -462,42 +350,29 @@ def main():
         sys.exit(1)
 
     pdf_dir = Path(args.pdf_dir)
+    problems: List[str] = []
+    if args.recreate_index and not args.all_states:
+        log.error("--recreate-index needs --all-states")
+        sys.exit(1)
 
     # Stage: scrape
     if args.stage in ("all", "scrape"):
-        # Check which states need scraping
-        states_to_scrape = []
-        for state in states:
-            meta_path = pdf_dir / state / "metadata.jsonl"
-            if not meta_path.exists():
-                states_to_scrape.append(state)
-
-        if states_to_scrape:
-            log.info("Scraping %d states without metadata: %s",
-                     len(states_to_scrape), states_to_scrape)
-            chunk_size = 7
-            for i in range(0, len(states_to_scrape), chunk_size):
-                batch = states_to_scrape[i:i + chunk_size]
-                batch_str = ",".join(batch)
-                log.info("Scraping batch %d/%d: %s",
-                         i // chunk_size + 1,
-                         (len(states_to_scrape) + chunk_size - 1) // chunk_size,
-                         batch_str)
-                result = subprocess.run(
-                    [sys.executable, str(Path(__file__).parent / "scrape.py"),
-                     "--states", batch_str,
-                     "--pdf-dir", str(pdf_dir)] +
-                    (["--metadata-only"] if args.metadata_only else []),
-                    cwd=Path(__file__).resolve().parents[3],
-                )
-                if result.returncode != 0:
-                    log.warning("Scrape batch failed (exit %d) — continuing", result.returncode)
-        else:
-            log.info("All states have metadata — skipping scrape")
+        # Always run: it only fetches what is new or was missed last time.
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "scrape.py"),
+             "--states", ",".join(states),
+             "--pdf-dir", str(pdf_dir)] +
+            (["--metadata-only"] if args.metadata_only else []),
+            cwd=Path(__file__).resolve().parents[3],
+        )
+        if result.returncode != 0:
+            log.error("Scrape incomplete (exit %d), continuing with what is there",
+                      result.returncode)
+            problems.append("scrape incomplete, see each state's scrape_status.json")
 
     # Stage: process
     if args.stage in ("all", "process"):
-        run_process_stage(
+        problems += run_process_stage(
             states=states,
             pdf_dir=str(pdf_dir),
             gpu_workers=args.gpu_workers,
@@ -512,13 +387,18 @@ def main():
             ADLS_CONFIG["account_name"], ADLS_CONFIG["account_key"],
             ADLS_CONFIG["container_name"],
         )
-        run_es_stage(
+        stats = run_es_stage(
             fetcher=fetcher,
             states=states,
             recreate_index=args.recreate_index,
             no_resume=args.no_resume,
         )
+        if stats["errors"]:
+            problems.append(f"{stats['errors']} acts not uploaded to ES")
 
+    if problems:
+        log.error("=== State Acts finished with problems: %s. Run again. ===", "; ".join(problems))
+        sys.exit(1)
     log.info("=== State Acts pipeline complete ===")
 
 

@@ -31,6 +31,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent.parent))
 load_dotenv()
 
+from core.acts_scrape import PdfNames, load_metadata
 from core.acts_store import Deferred, stored_ids
 from core.adls_uploader import ADLSUploader
 from core.legal_text_cleaner import LegalTextCleaner
@@ -180,9 +181,7 @@ def process_act(
         return False
 
     # Locate PDF
-    pdf_filename = re.sub(r'[<>:"/\\|?*]', "_", act_name)
-    pdf_filename = re.sub(r"\s+", " ", pdf_filename).strip()[:200] + ".pdf"
-    pdf_path = pdf_dir / pdf_filename
+    pdf_path = pdf_dir / (meta.get("pdf_file") or PdfNames().name(meta))
 
     pdf_exists = pdf_path.exists()
     if not pdf_exists:
@@ -304,15 +303,8 @@ def main():
     log.info("%d acts already stored%s", len(stored),
              " — reprocessing (--no-resume)" if args.no_resume else " — skipping them")
 
-    metas = []
-    with metadata_path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    metas.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+    names = PdfNames()
+    metas = [{**m, "pdf_file": names.name(m)} for m in load_metadata(metadata_path)]
 
     log.info("Processing %d acts from %s", len(metas), metadata_path)
 
@@ -329,6 +321,10 @@ def main():
             log.warning("Deferred %s: %s", doc_id, exc)
             deferred += 1
             continue
+        except Exception as exc:   # one bad act must not stop the ones after it
+            log.error("Failed %s: %s", doc_id, exc, exc_info=True)
+            failed += 1
+            continue
         if ok:
             uploaded += 1
         else:
@@ -336,6 +332,8 @@ def main():
 
     log.info("Done. uploaded=%d  skipped=%d  deferred=%d  failed=%d",
              uploaded, skipped, deferred, failed)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

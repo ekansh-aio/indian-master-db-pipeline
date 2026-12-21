@@ -19,11 +19,58 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import torch
-from elasticsearch import AuthorizationException, Elasticsearch
+from elastic_transport import TlsError
+from elasticsearch import ApiError, AuthorizationException, Elasticsearch, TransportError
 from elasticsearch.helpers import bulk as es_bulk
 from sentence_transformers import SentenceTransformer
 
 log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Outages
+# ---------------------------------------------------------------------------
+
+BUSY = (429, 502, 503, 504)     # overloaded or restarting: worth waiting for
+OUTAGE_SECONDS = float(os.getenv("ES_OUTAGE_SECONDS", "1800"))   # how long to wait it out
+
+
+class _Outage:
+    """Waits longer and longer while ES is away, up to OUTAGE_SECONDS in all."""
+
+    def __init__(self, what: str):
+        self.what, self.delay, self.waited = what, 2.0, 0.0
+
+    def wait(self, why) -> bool:
+        """Sleep before another try. False once the time is used up."""
+        if self.waited >= OUTAGE_SECONDS:
+            return False
+        log.warning("  ES unavailable (%s: %s), trying again in %.0fs (waited %.0f of %.0fs)",
+                    self.what, why, self.delay, self.waited, OUTAGE_SECONDS)
+        time.sleep(self.delay)
+        self.waited += self.delay
+        self.delay = min(60.0, self.delay * 2)
+        return True
+
+
+def es_call(what: str, fn):
+    """fn(), called again while ES is unreachable, restarting or overloaded.
+
+    Every write here is by document ID, so repeating one cannot make duplicates.
+    Any other error is raised at once.
+    """
+    outage = _Outage(what)
+    while True:
+        try:
+            return fn()
+        except TlsError:
+            raise   # a certificate problem does not go away by waiting
+        except TransportError as e:
+            if not outage.wait(type(e).__name__):
+                raise
+        except ApiError as e:
+            if e.status_code not in BUSY or not outage.wait(f"HTTP {e.status_code}"):
+                raise
+
 
 # ---------------------------------------------------------------------------
 # ES client
@@ -34,7 +81,7 @@ def build_es_client(timeout: int = 120) -> Elasticsearch:
     """Build an Elasticsearch client from .env settings.
 
     Prefers ES_API_KEY; falls back to ES_USER/ES_PASS basic auth.
-    Exits with error if ES_URL is missing or unreachable.
+    Exits with error if ES_URL is missing or still unreachable after OUTAGE_SECONDS.
     """
     es_url = os.getenv("ES_URL")
     if not es_url:
@@ -53,7 +100,7 @@ def build_es_client(timeout: int = 120) -> Elasticsearch:
             es = Elasticsearch(es_url, request_timeout=timeout)
 
     try:
-        es.info()
+        es_call("connecting", es.info)
     except AuthorizationException:
         # Signed in, but the key may not read cluster info (index-only keys).
         # Index permissions are what matter, and are checked when first used.
@@ -81,11 +128,16 @@ def ensure_index(
     """Create or verify an ES index with the given schema.
 
     Args:
-        recreate: Drop and recreate if index exists (destructive).
+        recreate: Drop and recreate the index. Refused when it holds documents.
         shards, replicas: Override schema settings if index is created.
     """
-    exists = es.indices.exists(index=index_name)
+    exists = es_call("index check", lambda: es.indices.exists(index=index_name))
     if exists and recreate:
+        count = es_call("count", lambda: es.count(index=index_name))["count"]
+        if count:
+            raise RuntimeError(
+                f"index '{index_name}' holds {count} documents and may be in use; "
+                "not deleting it. Remove it by hand if that is really intended.")
         es.indices.delete(index=index_name)
         log.info("Dropped index: %s", index_name)
         exists = False
@@ -99,7 +151,7 @@ def ensure_index(
         schema.setdefault("settings", {})
         schema["settings"]["number_of_shards"] = schema["settings"].get("number_of_shards", shards)
         schema["settings"]["number_of_replicas"] = schema["settings"].get("number_of_replicas", replicas)
-        es.indices.create(index=index_name, body=schema)
+        es_call("index creation", lambda: es.indices.create(index=index_name, body=schema))
         log.info("Created index: %s  (shards=%s, replicas=%s)",
                  index_name,
                  schema["settings"]["number_of_shards"],
@@ -117,7 +169,8 @@ def bulk_mget_exists(es: Elasticsearch, index_name: str, doc_ids: List[str]) -> 
     """Single mget call to check which doc_ids exist in the index. Returns set of found IDs."""
     if not doc_ids:
         return set()
-    resp = es.mget(index=index_name, body={"ids": doc_ids}, _source=False)
+    resp = es_call("lookup", lambda: es.mget(
+        index=index_name, body={"ids": doc_ids}, _source=False))
     return {d["_id"] for d in resp["docs"] if d.get("found")}
 
 
@@ -132,6 +185,8 @@ def bulk_upload_with_retry(
 ) -> Tuple[int, int, set]:
     """Bulk upload with exponential-backoff retry. Retries only the failed subset.
 
+    An outage or overload is waited out (see es_call) and does not use up max_retries.
+
     Args:
         parent_docs: List of document dicts. Each must have the id_field key.
         id_field: Field name to use as ES _id (default: "doc_id").
@@ -144,12 +199,15 @@ def bulk_upload_with_retry(
     total_ok = 0
     last_errors: list = []
 
-    for attempt in range(max_retries):
+    outage = _Outage("bulk upload")
+    attempt = 0
+    while True:
         def _actions(docs):
             for doc in docs:
                 yield {"_index": index_name, "_id": doc.get(id_field), "_source": doc}
 
-        ok, errors = es_bulk(es, _actions(remaining), raise_on_error=False, chunk_size=bulk_batch_size)
+        ok, errors = es_call("bulk upload", lambda: es_bulk(
+            es, _actions(remaining), raise_on_error=False, chunk_size=bulk_batch_size))
         total_ok += ok
         last_errors = errors
 
@@ -158,8 +216,10 @@ def bulk_upload_with_retry(
             break
 
         failed_ids: set = set()
+        busy = True
         for e in errors:
             op = e.get("index") or e.get("create") or {}
+            busy = busy and op.get("status") in BUSY
             if "_id" in op:
                 failed_ids.add(op["_id"])
 
@@ -173,17 +233,23 @@ def bulk_upload_with_retry(
             break
 
         remaining = [d for d in remaining if d.get(id_field) in failed_ids]
-        if not remaining or attempt == max_retries - 1:
+        if not remaining:
+            break
+        if busy:
+            if outage.wait(f"{len(remaining)} docs refused for now"):
+                continue
+            break
+        attempt += 1
+        if attempt >= max_retries:
             break
 
-        log.warning("  Retrying %d failed docs (attempt %d/%d)", len(remaining), attempt + 2, max_retries)
-        time.sleep(retry_delay * (2 ** attempt))
+        log.warning("  Retrying %d failed docs (attempt %d/%d)", len(remaining), attempt + 1, max_retries)
+        time.sleep(retry_delay * (2 ** (attempt - 1)))
 
     total_failed = len(remaining)
     failed_ids = {d.get(id_field) for d in remaining if d.get(id_field)}
     if last_errors and remaining:
-        log.error("  %d docs permanently failed after %d attempts: %s",
-                  total_failed, max_retries, sorted(failed_ids)[:10])
+        log.error("  %d docs not uploaded: %s", total_failed, sorted(failed_ids)[:10])
 
     return total_ok, total_failed, failed_ids
 

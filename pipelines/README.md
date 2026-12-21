@@ -61,6 +61,12 @@ ADLS `app/High_Court_Judgements/year={Y}/court={C}/bench={B}/{file}.json`
 → ADLS `processed/High_Court_Judgements/year={Y}/court={C}/bench={B}/{file}_all_chunks.json`
 → top-12 select → embed → ES `hc_judgements`
 
+**Top-12 selection:** each chunk gets a role from the classifier in `final_model/`. The weights in
+`config.py` (`ROLE_WEIGHTS`) decide how many of the 12 places each role gets, and
+`doc_similarity` (cosine between the chunk and its judgment) decides which chunks of the role
+take them. Files in `processed/` written from 14 June 2026 until this was repaired have a
+`doc_similarity` of 0, so the earliest chunks of each role were taken.
+
 ## SC — Supreme Court Judgments
 
 ### Stage A — PDFs to ADLS (`scrape/sc/run.py`)
@@ -87,6 +93,22 @@ python pipelines/process/sc.py --stage chunk --year-range 2020 2026
 ADLS `app/Supreme_Court_Judgements/{Y}/{file}.json` → ... → ES `sc_judgements`
 
 Note: SC uses bare year directories (`1950/`), not `year=1950/` like HC.
+
+## Acts: scraping and the live indexes
+
+**The acts scrapers do not work at the moment.** `www.indiacode.nic.in` now redirects to a rebuilt
+site, `indiacode.gov.in` (seen 21 December 2026), where the old listing pages and act IDs do not
+exist. The scrapers report this and exit with code 1. Acts already stored are not affected.
+
+- Every scrape writes `scrape_status.json` beside `metadata.jsonl`: `complete`, and each list page,
+  act and PDF it could not get. An incomplete scrape exits with code 1.
+- Run the scrape again to fill the gaps. Acts already listed in `metadata.jsonl` are not fetched
+  again; new acts and missing PDFs are.
+- The ES stage uploads whatever the index lacks, by asking the index itself. Acts it could not
+  read or upload are counted, and `run.py` then exits with code 1.
+- **The live indexes are never deleted.** `--recreate-index` fills a new index,
+  `<name>_rebuild_<time>`, and compares it with the live one. Pointing the product at it is a
+  manual step. For State Acts it needs `--all-states`.
 
 ## Central Acts
 
@@ -121,8 +143,8 @@ The scrape and process code is in `pipeline/`.
   A short scanned act that OCR cannot read stays deferred.
 - Needs a CUDA GPU, or `--no-gpu`.
 - OCR needs `pytesseract`, `pdf2image`, and the tesseract and poppler binaries.
-- Process after scraping has finished. A scrape that is killed mid-download can leave a
-  truncated PDF, which later scrapes do not download again.
+- Process after scraping has finished. PDFs left truncated by scrapes before December 2026 are
+  not downloaded again; delete them first.
 
 ## State Acts
 
@@ -159,14 +181,13 @@ PDFs are not stored in ADLS. The scrape and process code is in `pipeline/`.
   `langdetect`. Without them, acts that need them are deferred.
 - `run.py` waits 15 minutes for new metadata before it finishes each state. It shows each state's
   counts; the reason for each deferred act is in `process_state_acts.log`.
-- Process after scraping has finished. An act whose PDF is still downloading is deferred, and a
-  scrape that is killed mid-download can leave a truncated PDF.
+- Process after scraping has finished. An act whose PDF is still downloading is deferred.
 
 ## Legal Dictionary
 
 ```bash
 python pipelines/legal_dictionary/run.py
-python pipelines/legal_dictionary/run.py --recreate-index
+python pipelines/legal_dictionary/run.py --recreate-index   # refused while the index holds documents
 python pipelines/legal_dictionary/run.py --no-resume
 ```
 

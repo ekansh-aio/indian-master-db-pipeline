@@ -361,6 +361,9 @@ class FakeChunker:
     def assemble_chunks_cpu(self, text, sentences, embeddings):
         return [{"text": text}], [text]
 
+    def score_chunks(self, docs):
+        return [[0.5] * len(chunks) for _, chunks in docs]
+
 
 def stage_b():
     p = hc.JudgmentPipeline.__new__(hc.JudgmentPipeline)

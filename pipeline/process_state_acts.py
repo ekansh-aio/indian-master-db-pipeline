@@ -68,6 +68,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent.parent))
 load_dotenv()
 
+from core.acts_scrape import PdfNames, load_metadata
 from core.acts_store import Deferred, stored_ids
 from core.adls_uploader import ADLSUploader
 from core.legal_text_cleaner import LegalTextCleaner
@@ -376,9 +377,7 @@ def process_act(meta: dict, pdf_dir: Path, state_key: str, ctx: _ProcessContext)
     # ------------------------------------------------------------------
     # Phase 1: Locate PDF + measure size  (I/O — no GPU lock)
     # ------------------------------------------------------------------
-    sanitized = re.sub(r'[<>:"/\\|?*]', "_", act_name)
-    sanitized = re.sub(r"\s+", " ", sanitized).strip()[:200]
-    pdf_path  = pdf_dir / (sanitized + ".pdf")
+    pdf_path  = pdf_dir / (meta.get("pdf_file") or PdfNames().name(meta))
     if not pdf_path.exists():
         alt = pdf_dir / (doc_id + ".pdf")
         if alt.exists():
@@ -735,6 +734,7 @@ def main():
                         processed, skipped, failed, rate * 60,
                     )
 
+            names = PdfNames()
             seen_handles: set = set()
             submitted = 0
 
@@ -763,6 +763,7 @@ def main():
                             if h in seen_handles:
                                 continue
                             seen_handles.add(h)
+                            meta["pdf_file"] = names.name(meta)
                             fut = pool.submit(_run_act, meta, pdf_dir, state_key, ctx)
                             futures[fut] = meta
                             submitted += 1
@@ -798,15 +799,7 @@ def main():
 
             else:
                 # Batch mode: load all metadata upfront (scraping must be complete)
-                metas = []
-                with meta_path.open(encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            try:
-                                metas.append(json.loads(line))
-                            except json.JSONDecodeError:
-                                pass
+                metas = [{**m, "pdf_file": names.name(m)} for m in load_metadata(meta_path)]
 
                 log.info("Loaded %d acts for %s", len(metas), state_key)
                 total_acts = len(metas)
@@ -860,6 +853,8 @@ def main():
     log.info("=" * 60)
     log.info("ALL DONE — processed=%d  skipped=%d  deferred=%d  failed=%d  elapsed=%.0fmin",
              total_processed, total_skipped, total_deferred, total_failed, elapsed / 60)
+    if total_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

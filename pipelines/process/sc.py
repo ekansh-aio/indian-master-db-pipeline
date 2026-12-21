@@ -119,6 +119,10 @@ def run_batch(items: list, counts: list, fn, what: str, errors: list) -> None:
 # Helpers (mirror existing adls_pipeline.py — unchanged semantics)
 # ---------------------------------------------------------------------------
 
+def document_text(doc: Dict) -> str:
+    return doc.get("full_text") or doc.get("judgment_text") or doc.get("text", "")
+
+
 def attach_same_role_chunk_ids(chunks: List[Dict]) -> None:
     role_to_ids: Dict = defaultdict(list)
     for c in chunks:
@@ -378,7 +382,7 @@ class JudgmentPipeline:
             doc_id = generate_doc_id(source_file, self.collection)
             acp = get_all_chunks_path(source_file, self.collection)
             try:
-                text = doc.get("full_text") or doc.get("judgment_text") or doc.get("text", "")
+                text = document_text(doc)
                 if not text:
                     log.warning("No text in %s, skipped", source_file)
                     return
@@ -502,6 +506,13 @@ class JudgmentPipeline:
                     for (did, d, acp, chunks, _) in items:
                         plain = [(ch.to_dict() if hasattr(ch, "to_dict") else dict(ch)) for ch in chunks]
                         out.append((did, d, acp, plain))
+                # Top-K selection ranks the chunks of a role by this score.
+                if CHUNKING_CONFIG["compute_doc_similarity"]:
+                    scores = self.semantic_chunker.score_chunks(
+                        [(document_text(d), ctexts) for _, d, _, _, ctexts in items])
+                    for (_, _, _, enriched), doc_scores in zip(out, scores):
+                        for cd, score in zip(enriched, doc_scores):
+                            cd["doc_similarity"] = score
                 for result in out:
                     q_roles.put(result)
             def flush():
@@ -584,6 +595,9 @@ class JudgmentPipeline:
                             upload_stats["adls_uploaded"] += 1
                             upload_stats["total_chunks"] += n_chunks
                             ok_relpaths.add(rel_path)
+                        else:
+                            # Not in the inventory, so the next run does it again.
+                            errors.append(RuntimeError(f"processed/ upload failed: {rel_path}"))
                     all_processed_relpaths.update(ok_relpaths)
                 return ok_relpaths
 

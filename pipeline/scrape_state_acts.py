@@ -7,9 +7,7 @@ Run:
   python pipeline/scrape_state_acts.py --states karnataka --metadata-only
 """
 import argparse
-import json
 import logging
-import os
 import re
 import sys
 import time
@@ -21,6 +19,10 @@ import requests
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from core.acts_scrape import fetch_missing_pdfs, have_pdf, save_pdf, walk_acts
 
 logging.basicConfig(
     level=logging.INFO,
@@ -171,7 +173,7 @@ def scrape_list_page(session: requests.Session, state_id: str, offset: int) -> t
 
     resp = _get(session, browse_url)
     if resp is None:
-        return [], True
+        return None   # failed: not the same as an empty page
 
     soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -271,14 +273,8 @@ def scrape_act_page(
     }
 
 
-def _sanitize_filename(name: str) -> str:
-    name = re.sub(r'[<>:"/\\|?*]', "_", name)
-    name = re.sub(r"\s+", " ", name).strip()
-    return name[:200]
-
-
 def download_pdf(session: requests.Session, pdf_url: str, dest_path: Path) -> bool:
-    if dest_path.exists() and dest_path.stat().st_size > 1024:
+    if have_pdf(dest_path):
         log.debug("Already downloaded: %s", dest_path.name)
         return True
 
@@ -288,16 +284,12 @@ def download_pdf(session: requests.Session, pdf_url: str, dest_path: Path) -> bo
             log.warning("PDF attempt %d/%d failed: %s", attempt, PDF_MAX_RETRIES, pdf_url)
             continue
         try:
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with dest_path.open("wb") as f:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    f.write(chunk)
+            save_pdf(resp, dest_path)
             size_kb = dest_path.stat().st_size // 1024
             log.info("  PDF saved: %s (%d KB)", dest_path.name, size_kb)
             return True
         except Exception as e:
-            log.warning("Write failed for %s: %s", dest_path.name, e)
-            dest_path.unlink(missing_ok=True)
+            log.warning("Download failed for %s: %s", dest_path.name, e)
 
     log.error("PDF permanently failed after %d attempts: %s", PDF_MAX_RETRIES, pdf_url)
     return False
@@ -310,114 +302,31 @@ def scrape_state(
     metadata_only: bool,
     pdfs_only: bool,
     start_offset: int,
-) -> None:
-    state_id = STATE_IDS[state_key]
+) -> bool:
+    """True if nothing of the state is missing."""
     state_dir = out_dir / state_key
-    state_dir.mkdir(parents=True, exist_ok=True)
-    metadata_path = state_dir / "metadata.jsonl"
-
     log.info("=" * 60)
-    log.info("State: %s  (id=%s)  out=%s", STATE_DISPLAY_NAMES[state_key], state_id, state_dir)
+    log.info("State: %s  (id=%s)  out=%s", STATE_DISPLAY_NAMES[state_key],
+             STATE_IDS[state_key], state_dir)
 
-    seen_handles: set = set()
-    if metadata_path.exists():
-        with metadata_path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        seen_handles.add(json.loads(line)["handle_id"])
-                    except (json.JSONDecodeError, KeyError):
-                        pass
-        log.info("Resuming: %d acts already in metadata.jsonl", len(seen_handles))
+    def fetch_pdf(url: str, dest: Path) -> bool:
+        return download_pdf(session, url, dest)
 
     if pdfs_only:
-        if not metadata_path.exists():
+        if not (state_dir / "metadata.jsonl").exists():
             log.error("No metadata.jsonl for %s — run without --pdfs-only first", state_key)
-            return
-        metas = []
-        with metadata_path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        metas.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
-        downloaded = skipped = failed = 0
-        for meta in metas:
-            if not meta.get("pdf_url"):
-                continue
-            dest = state_dir / (_sanitize_filename(meta["act_name"]) + ".pdf")
-            if dest.exists() and dest.stat().st_size > 1024:
-                skipped += 1
-                continue
-            ok = download_pdf(session, meta["pdf_url"], dest)
-            (downloaded if ok else failed).__class__  # no-op
-            if ok:
-                downloaded += 1
-            else:
-                failed += 1
-            time.sleep(DELAY_BETWEEN_PDFS)
-        log.info("PDFs for %s — downloaded=%d  skipped=%d  failed=%d",
-                 state_key, downloaded, skipped, failed)
-        return
+            return False
+        return fetch_missing_pdfs(state_dir, fetch_pdf, DELAY_BETWEEN_PDFS) == 0
 
-    offset = start_offset
-    total_scraped = 0
-    total_downloaded = 0
-    consecutive_empty = 0
-
-    while True:
-        act_urls, has_next = scrape_list_page(session, state_id, offset)
-
-        if not act_urls:
-            consecutive_empty += 1
-            if consecutive_empty >= 3 or not has_next:
-                log.info("No more acts at offset=%d for %s", offset, state_key)
-                break
-            offset += 200
-            time.sleep(DELAY_BETWEEN_PAGES)
-            continue
-        consecutive_empty = 0
-
-        for i, act_url in enumerate(act_urls):
-            meta = scrape_act_page(session, act_url, state_key)
-            if meta is None:
-                continue
-            if meta["handle_id"] in seen_handles:
-                log.debug("Already scraped: %s", meta["handle_id"])
-                continue
-
-            seen_handles.add(meta["handle_id"])
-            total_scraped += 1
-
-            with metadata_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(meta, ensure_ascii=False) + "\n")
-
-            log.info("[%d] %s  year=%s  pdf=%s",
-                     total_scraped, meta["act_name"][:70],
-                     meta["year"] or "?", "yes" if meta["pdf_exists"] else "no")
-
-            if not metadata_only and meta["pdf_exists"]:
-                dest = state_dir / (_sanitize_filename(meta["act_name"]) + ".pdf")
-                ok = download_pdf(session, meta["pdf_url"], dest)
-                if ok:
-                    total_downloaded += 1
-                time.sleep(DELAY_BETWEEN_PDFS)
-
-            if i < len(act_urls) - 1:
-                time.sleep(DELAY_BETWEEN_ACTS)
-
-        if not has_next:
-            log.info("Last page reached at offset=%d for %s", offset, state_key)
-            break
-
-        offset += 200
-        log.info("Sleeping %ds before next list page …", DELAY_BETWEEN_PAGES)
-        time.sleep(DELAY_BETWEEN_PAGES)
-
-    log.info("Done %s — scraped=%d  pdfs=%d", state_key, total_scraped, total_downloaded)
+    return walk_acts(
+        state_dir,
+        lambda offset: scrape_list_page(session, STATE_IDS[state_key], offset),
+        lambda url: scrape_act_page(session, url, state_key),
+        fetch_pdf,
+        metadata_only=metadata_only, start_offset=start_offset,
+        page_delay=DELAY_BETWEEN_PAGES, act_delay=DELAY_BETWEEN_ACTS,
+        pdf_delay=DELAY_BETWEEN_PDFS,
+    )["complete"]
 
 
 def main():
@@ -451,19 +360,25 @@ def main():
 
     session = _make_session()
 
+    incomplete = []
     for i, state_key in enumerate(states):
-        scrape_state(
+        complete = scrape_state(
             session, state_key, out_dir,
             metadata_only=args.metadata_only,
             pdfs_only=args.pdfs_only,
             start_offset=args.start_offset if len(states) == 1 else 0,
         )
+        if not complete:
+            incomplete.append(state_key)
         if i < len(states) - 1:
             log.info("Pausing 20s before next state …")
             time.sleep(20)
 
     log.info("=" * 60)
     log.info("All done. States processed: %d", len(states))
+    if incomplete:
+        log.error("States with acts missing: %s", ", ".join(incomplete))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
