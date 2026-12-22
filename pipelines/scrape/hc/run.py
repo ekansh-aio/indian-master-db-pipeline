@@ -17,6 +17,15 @@ Resume and duplicates (SQLite, see tracker.py):
   - Each court is walked month by month, oldest first. A month is marked done
     only after all its results were processed, and is skipped on later runs once
     that happened at least OVERLAP_DAYS after it ended (--rescan overrides).
+    Months that ended under RECHECK_FOR_DAYS ago are searched again every
+    RECHECK_EVERY_DAYS, for judgments the portal publishes late.
+  - A month is not marked done, and the run exits with 1, when the portal
+    returns fewer results than it announced, returns nothing without saying the
+    month is empty, or when many of its judgments fail (over LOSS_RATIO of them
+    and at least LOSS_MIN, or all of them): that looks like a portal change, not
+    a few bad files. Scans that need OCR do not count; they are stored.
+  - A stored PDF smaller than 1 KB is opened, and if it is a portal error page
+    it is fetched again when its month is walked (--sync-index reads sizes).
   - A judgment that fails is recorded with the reason and retried on later runs,
     up to SCRAPE_MAX_ATTEMPTS (default 3), then parked (--retry-dead revives).
   - Only one run at a time may use a tracker DB.
@@ -105,6 +114,10 @@ DIST_CODES_BY_COURT = {
 
 DEFAULT_BOOTSTRAP = "2008-01-01"
 OVERLAP_DAYS      = 14   # the portal can publish a judgment this long after its date
+RECHECK_FOR_DAYS   = int(os.getenv("SCRAPE_RECHECK_FOR_DAYS", "365"))
+RECHECK_EVERY_DAYS = int(os.getenv("SCRAPE_RECHECK_EVERY_DAYS", "30"))
+LOSS_RATIO        = 0.02  # failed share of a month's judgments that fails the run
+LOSS_MIN          = 5
 MAX_DOC_ATTEMPTS  = int(os.getenv("SCRAPE_MAX_ATTEMPTS", "3"))
 FLUSH_SECONDS     = int(os.getenv("SCRAPE_FLUSH_SECONDS", "1800"))
 MAX_RPS           = float(os.getenv("SCRAPE_MAX_RPS", str(DEFAULT_MAX_RPS)))
@@ -277,7 +290,8 @@ def _resolve_start_date(court_code: str, conn,
     """Pick the start date for this court's scrape run.
 
     The cursor only moves over contiguous finished windows, so resume from it,
-    stepping back OVERLAP_DAYS to catch late-appearing judgments.
+    stepping back OVERLAP_DAYS to catch late-appearing judgments, and far enough
+    to include the months due for a recheck.
     """
     if explicit_start:
         return explicit_start
@@ -290,7 +304,9 @@ def _resolve_start_date(court_code: str, conn,
     overlap_start = (
         datetime.strptime(cursor, "%Y-%m-%d") - timedelta(days=OVERLAP_DAYS)
     )
-    return overlap_start.strftime("%Y-%m-%d")
+    recheck_start = (date.today() - timedelta(days=RECHECK_FOR_DAYS)).replace(day=1)
+    return max(DEFAULT_BOOTSTRAP,
+               min(overlap_start.strftime("%Y-%m-%d"), recheck_start.isoformat()))
 
 
 # ── Validation ─────────────────────────────────────────────────────────────────
@@ -319,11 +335,13 @@ def _scrape_court(court_code: str, scrapers: list, conn, start: str, end: str,
     short: list[str] = []
 
     def walk(from_date: str, to_date: str) -> bool:
-        """False if interrupted. A window with results missing goes to `short`."""
+        """False if interrupted. An incomplete window goes to `short`."""
         if not all(s.walk(from_date, to_date) for s in scrapers):
             return False
-        if any(s.missing for s in scrapers):
-            short.append(f"{from_date}..{to_date}")
+        problem = _window_problem(scrapers)
+        if problem:
+            log.error("  court=%s %s..%s: %s", court_code, from_date, to_date, problem)
+            short.append(f"{from_date}..{to_date} ({problem})")
         else:
             walked.append((from_date, to_date))
         return True
@@ -340,7 +358,8 @@ def _scrape_court(court_code: str, scrapers: list, conn, start: str, end: str,
         if _shutdown.is_set():
             return
         if not rescan and window_settled(conn, court_code, from_date, to_date,
-                                         OVERLAP_DAYS):
+                                         OVERLAP_DAYS, RECHECK_FOR_DAYS,
+                                         RECHECK_EVERY_DAYS):
             settled += 1
             if not dry_run:
                 advance_cursor(conn, court_code, from_date, to_date,
@@ -383,11 +402,25 @@ def _scrape_court(court_code: str, scrapers: list, conn, start: str, end: str,
     _raise_if_short(court_code, short)
 
 
+def _window_problem(scrapers: list) -> str:
+    """Why a walked window cannot count as complete, "" if it can."""
+    missing = sum(s.missing for s in scrapers)
+    if missing:
+        return f"{missing} announced results not returned"
+    if any(s.empty_unconfirmed for s in scrapers):
+        return "no results and no total from the portal"
+    walked = sum(s.walked for s in scrapers)
+    lost = sum(s.lost for s in scrapers)
+    if (lost >= LOSS_MIN and lost > LOSS_RATIO * walked) or (walked >= 3 and lost == walked):
+        return (f"{lost} of {walked} judgments failed (see --status); "
+                "if the portal changed, fix the scraper and use --retry-dead")
+    return ""
+
+
 def _raise_if_short(court_code: str, short: list) -> None:
     if short:
         raise SearchError(
-            f"{court_code}: fewer results than the portal announced for "
-            f"{', '.join(short)}; not marked finished, run again")
+            f"{court_code}: not marked finished, run again: {'; '.join(short)}")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────

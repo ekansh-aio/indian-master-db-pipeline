@@ -603,7 +603,9 @@ class CompletenessTests(TempTracker):
         s._stop, s._statuses = threading.Event(), {}
         s._upload_streak = s._completed = s._since_refresh = 0
         s.stats = MagicMock()
-        s.missing = s._announced = 0
+        s.missing = s._announced = s.walked = s.lost = 0
+        s.empty_unconfirmed = s._total_given = False
+        s._dead = {}
         s._month = ""
         s._ensure_session = lambda: None
         if handle:
@@ -659,8 +661,8 @@ class CompletenessTests(TempTracker):
         tracker.record_failure(self.conn, "k", "1~1", "", "2023-02", "error", "", "",
                                False, 3)
         walked = []
-        self.scrape(SimpleNamespace(seen=set(), missing=0,
-                                    walk=lambda a, b: walked.append((a, b)) or True))
+        self.scrape(SimpleNamespace(seen=set(), missing=0, walked=0, lost=0,
+                                    empty_unconfirmed=False, walk=lambda a, b: walked.append((a, b)) or True))
         self.assertIn(("2023-02-01", "2023-02-28"), walked)
         self.assertEqual(self.conn.execute(
             "SELECT reason FROM failures").fetchone()[0], "not_returned")

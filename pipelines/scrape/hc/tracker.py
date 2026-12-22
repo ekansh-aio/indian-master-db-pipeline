@@ -171,17 +171,27 @@ def find_doc(conn: sqlite3.Connection, dataset: str, key: str) -> Optional[str]:
 
 def file_insert(conn: sqlite3.Connection, path: str, dataset: str,
                 size_bytes: int, uploaded_at: str) -> None:
-    """Record a successfully uploaded file. INSERT OR IGNORE — safe to call twice."""
+    """Record a successfully uploaded file. Safe to call twice; a file stored
+    again over an older one gets its new size."""
     year = _year_of(path)
     with _lock, conn:
         conn.execute(
-            "INSERT OR IGNORE INTO files(path, dataset, size_bytes, uploaded_at, doc_key)"
-            " VALUES (?,?,?,?,?)",
+            "INSERT INTO files(path, dataset, size_bytes, uploaded_at, doc_key)"
+            " VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET"
+            " size_bytes=excluded.size_bytes, uploaded_at=excluded.uploaded_at",
             (path, dataset, size_bytes, uploaded_at, doc_key(path)),
         )
         if year is not None:
             conn.execute("INSERT OR IGNORE INTO inventory_dirty VALUES (?,?)",
                          (dataset, year))
+
+
+def file_size(conn: sqlite3.Connection, path: str) -> int:
+    """Stored size of an indexed file; 0 when unknown (indexed from an inventory)."""
+    with _lock:
+        row = conn.execute("SELECT size_bytes FROM files WHERE path=?",
+                           (path,)).fetchone()
+    return row[0] if row else 0
 
 
 def file_count(conn: sqlite3.Connection, dataset: str) -> int:
@@ -215,19 +225,22 @@ def is_synced(conn: sqlite3.Connection, dataset: str, year: int) -> bool:
 
 def add_history(conn: sqlite3.Connection, dataset: str, year: int,
                 paths: Iterable[str], source: str,
-                gone: Iterable[str] = ()) -> int:
+                gone: Iterable[str] = (), sizes: Optional[dict] = None) -> int:
     """Import existing ADLS paths, forget `gone` ones, mark the partition synced.
 
+    sizes ({path: bytes}, from a listing) replaces the recorded sizes.
     One transaction: all of the partition is recorded, or none of it.
     """
     paths = list(paths)
+    sizes = sizes or {}
     with _lock, conn:
         conn.executemany("DELETE FROM files WHERE dataset=? AND path=?",
                          [(dataset, p) for p in gone])
         conn.executemany(
-            "INSERT OR IGNORE INTO files(path, dataset, size_bytes, uploaded_at, doc_key)"
-            " VALUES (?,?,0,'',?)",
-            ((p, dataset, doc_key(p)) for p in paths),
+            "INSERT INTO files(path, dataset, size_bytes, uploaded_at, doc_key)"
+            " VALUES (?,?,?,'',?) ON CONFLICT(path) DO UPDATE SET"
+            " size_bytes=excluded.size_bytes WHERE excluded.size_bytes > 0",
+            ((p, dataset, sizes.get(p, 0), doc_key(p)) for p in paths),
         )
         conn.execute(
             "INSERT OR REPLACE INTO synced_partitions VALUES (?,?,?,?,datetime('now'))",
@@ -297,6 +310,14 @@ def failure_statuses(conn: sqlite3.Connection, court: str) -> dict[str, str]:
     with _lock:
         rows = conn.execute("SELECT doc_key, status FROM failures WHERE court=?",
                             (court,)).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def dead_reasons(conn: sqlite3.Connection, court: str) -> dict[str, str]:
+    """{doc_key: reason} of this court's parked judgments."""
+    with _lock:
+        rows = conn.execute("SELECT doc_key, reason FROM failures WHERE court=?"
+                            " AND status='dead'", (court,)).fetchall()
     return {r[0]: r[1] for r in rows}
 
 
@@ -391,17 +412,24 @@ def _advance_cursor(conn: sqlite3.Connection, court: str, from_date: str,
 
 
 def window_settled(conn: sqlite3.Connection, court: str, from_date: str,
-                   to_date: str, settle_days: int) -> bool:
+                   to_date: str, settle_days: int, recheck_for: int = 0,
+                   recheck_every: int = 0, today: Optional[str] = None) -> bool:
     """True if this window was already walked late enough to be complete.
 
     The portal publishes some judgments days after their decision date, so a
     walk made within settle_days of the window's end does not count as final.
+    It also adds a few much later. So until one walk was made recheck_for days
+    after the window ended, the window is due again recheck_every days after
+    its last walk.
     """
+    today = today or date.today().isoformat()
     with _lock:
         row = conn.execute(
             "SELECT 1 FROM windows_done WHERE court=? AND from_date<=? AND to_date>=?"
-            " AND completed_on >= date(?, ?) LIMIT 1",
-            (court, from_date, to_date, to_date, f"+{settle_days} days"),
+            " AND completed_on >= date(?, ?)"
+            " AND (completed_on >= date(?, ?) OR completed_on > date(?, ?)) LIMIT 1",
+            (court, from_date, to_date, to_date, f"+{settle_days} days",
+             to_date, f"+{recheck_for} days", today, f"-{recheck_every} days"),
         ).fetchone()
     return row is not None
 

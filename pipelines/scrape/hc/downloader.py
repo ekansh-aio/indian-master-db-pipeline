@@ -29,13 +29,14 @@ import requests
 from bs4 import BeautifulSoup
 from lxml import html as LH
 
-from core.pdf_check import inspect_pdf as _inspect_pdf
+from core.pdf_check import inspect_pdf, looks_garbled
 from pipelines.scrape.hc.pacer import PACER, PortalAbort
 from pipelines.scrape.hc.session import (
     ECourtSession, ROOT_URL, SEARCH_URL, PDF_LINK_URL,
 )
 from pipelines.scrape.hc.tracker import (
-    clear_failure, failure_statuses, file_insert, find_doc, record_failure,
+    clear_failure, dead_reasons, failure_statuses, file_insert, file_size, find_doc,
+    record_failure,
 )
 
 log = logging.getLogger("hc.scrape.downloader")
@@ -47,6 +48,7 @@ UPLOAD_RETRIES     = 3
 SEARCH_RETRIES     = 5
 PROGRESS_INTERVAL  = 500   # log a progress line every N results processed
 MAX_UPLOAD_STREAK  = 5     # consecutive failed uploads before giving up on storage
+MIN_PDF_BYTES      = 1024  # a stored "PDF" smaller than this is a portal error page
 TRANSIENT_STATUSES = (408, 429, 500, 502, 503, 504)
 
 # failure reason -> stats bucket
@@ -62,6 +64,7 @@ _STAT_FOR_REASON = {
     "needs_ocr": "no_text",
     "unreadable_pdf": "no_text",
     "encrypted_pdf": "no_text",
+    "garbled_text": "no_text",
 }
 
 # ── search payload template ────────────────────────────────────────────────────
@@ -132,11 +135,24 @@ def _parse_pdf_link_payload() -> dict:
     return {k: v[0] for k, v in qs.items()}
 
 
+_OPEN_PDF = re.compile(
+    r"""open_pdf\(\s*(['"]).*?\1\s*,\s*(['"]).*?\2\s*,\s*(['"])(.*?)\3""")
+
+
 def _extract_pdf_fragment(onclick: str) -> Optional[str]:
-    m = re.search(r"(?:javascript:)?open_pdf\('.*?','.*?','(.*?)'\)", onclick)
+    """PDF path from open_pdf('a','b','path'), single or double quotes."""
+    m = _OPEN_PDF.search(onclick)
     if m:
-        return m.group(1).split("#")[0]
+        return m.group(4).split("#")[0]
     return None
+
+
+def _inspect_pdf(data: bytes) -> tuple[str, str]:
+    """inspect_pdf, also rejecting text that is only symbols (broken fonts)."""
+    problem, text = inspect_pdf(data)
+    if not problem and looks_garbled(text):
+        return "garbled_text", ""
+    return problem, text
 
 
 def _extract_bench(pdf_fragment: str) -> Optional[str]:
@@ -242,14 +258,14 @@ def _build_app_doc(pdf_stem: str, year: int, court_s3: str, bench: str,
     }
 
 
-def _announced_total(report: dict) -> int:
-    """How many results the portal says the search has, 0 if it does not say."""
+def _announced_total(report: dict) -> Optional[int]:
+    """How many results the portal says the search has, None if it does not say."""
     for name in ("iTotalDisplayRecords", "iTotalRecords"):
         try:
-            return int(report[name])
+            return int(str(report[name]).replace(",", ""))
         except (KeyError, TypeError, ValueError):
             continue
-    return 0
+    return None
 
 
 class CourtScraper:
@@ -323,6 +339,7 @@ class CourtScraper:
         self._completed     = 0       # judgments finished, for --limit
         self._upload_streak = 0
         self._statuses: dict[str, str] = {}
+        self._dead: dict[str, str] = {}
 
         self.stats = {
             "pages": 0, "results": 0,
@@ -334,6 +351,9 @@ class CourtScraper:
             "session_refreshes": 0,
         }
         self.missing = 0              # results of the last walk the portal withheld
+        self.walked = 0               # results met in the last walk
+        self.lost = 0                 # of those, how many failed (scans excepted)
+        self.empty_unconfirmed = False  # last walk found nothing, and no total
         self._announced = 0           # results it says the window has (0: unknown)
         self._month = ""              # "YYYY-MM" of the window being walked
 
@@ -412,6 +432,19 @@ class CourtScraper:
             return None
         return data
 
+    def _is_error_page(self, rel_path: str) -> bool:
+        """True if the stored PDF is the portal's error page. Only files indexed
+        as smaller than MIN_PDF_BYTES are opened: a few real PDFs are that small."""
+        if not 0 < file_size(self.conn, rel_path) < MIN_PDF_BYTES:
+            return False
+        if self.reader is None:
+            return True
+        try:
+            data = self.reader(f"{self.adls_prefix}/{rel_path}")
+        except Exception as e:
+            raise DocFailure("storage_read_fail", f"{rel_path}: {e}")
+        return data is None or b"%PDF-" not in data[:1024]
+
     # ── PDF download ───────────────────────────────────────────────────────────
 
     def _download_pdf(self, pdf_fragment: str, row_pos: int) -> bytes:
@@ -478,7 +511,13 @@ class CourtScraper:
         self._sync_year(j.year)
         pdf_path = find_doc(self.conn, self.dataset, j.key)
         app_path = find_doc(self.app_conn, self.app_dataset, j.key)
-        if pdf_path and app_path:
+        error_page = bool(pdf_path) and self._is_error_page(pdf_path)
+        if error_page:
+            # An earlier run stored the portal's error page as the PDF (and an
+            # app/ doc without text): fetch it again and replace both.
+            log.warning("  stored PDF is an error page, fetching again: %s", pdf_path)
+            app_path = None
+        elif pdf_path and app_path:
             return "skipped"
         if self.dry_run:
             log.debug("  [dry-run] would fetch %s", j.key)
@@ -491,7 +530,7 @@ class CourtScraper:
 
         # An earlier pipeline may have stored the PDF but never built the doc.
         data = None
-        if pdf_path and self.reader:
+        if pdf_path and self.reader and not error_page:
             data = self._stored_pdf(pdf_rel)
         backfill = data is not None
         if data is None:
@@ -533,6 +572,9 @@ class CourtScraper:
         """Process one judgment and record the outcome. False if interrupted."""
         if self._statuses.get(j.key) == "dead":
             self.stats["parked"] += 1
+            # Still missing: a parked judgment counts against its month.
+            if _STAT_FOR_REASON.get(self._dead.get(j.key, ""), "errors") != "no_text":
+                self.lost += 1
             return True
         try:
             outcome = self._process(j, row_pos)
@@ -545,7 +587,10 @@ class CourtScraper:
                 "error", f"{type(e).__name__}: {e}")
             if not isinstance(e, DocFailure):
                 log.error("  unexpected error on %s", j.key, exc_info=True)
-            self.stats[_STAT_FOR_REASON.get(failure.reason, "errors")] += 1
+            bucket = _STAT_FOR_REASON.get(failure.reason, "errors")
+            self.stats[bucket] += 1
+            if bucket != "no_text":   # a scan is stored and waits for OCR
+                self.lost += 1
             if not self.dry_run:
                 attempts, status = record_failure(
                     self.conn, j.key, self.court_code, j.bench, j.decision_date or self._month,
@@ -597,7 +642,10 @@ class CourtScraper:
                 if not isinstance(report, dict) or not isinstance(report.get("aaData"), list):
                     # Never read "no results" into an answer without a result list.
                     raise ValueError(f"no result list: {rd.get('errormsg') or sorted(rd)}")
-                self._announced = max(self._announced, _announced_total(report))
+                total = _announced_total(report)
+                if total is not None:
+                    self._total_given = True
+                    self._announced = max(self._announced, total)
                 return report["aaData"]
             except PortalAbort:
                 raise
@@ -619,7 +667,10 @@ class CourtScraper:
         log.info("  court=%s  %s to %s  dist_code=%s",
                  self.court_code, from_date, to_date, self.dist_code or "all")
         self._statuses = failure_statuses(self.conn, self.court_code)
-        self.missing = self._announced = 0
+        self._dead = dead_reasons(self.conn, self.court_code)
+        self.missing = self._announced = self.walked = self.lost = 0
+        self.empty_unconfirmed = False
+        self._total_given = False
         self._month = from_date[:7]
 
         payload = _parse_search_payload()
@@ -641,6 +692,9 @@ class CourtScraper:
                 return False
             if not rows:
                 got = int(payload["iDisplayStart"])
+                # Nothing at all and no total to say so: an answer that only
+                # looks like a search, not proof that the month is empty.
+                self.empty_unconfirmed = got == 0 and not self._total_given
                 self.missing = max(0, self._announced - got)
                 if self.missing:
                     log.error("  [%s] %s to %s: only %d of %d announced results",
@@ -661,6 +715,7 @@ class CourtScraper:
                 if j.key in self.seen:
                     continue
                 self.stats["results"] += 1
+                self.walked           += 1
                 results_since_log     += 1
                 if not self._handle(j, idx):
                     return False

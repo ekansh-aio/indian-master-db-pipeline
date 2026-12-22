@@ -5,6 +5,7 @@ producers, so both treat broken, encrypted and scanned files the same way.
 
 import io
 import logging
+import re
 
 from pypdf import PdfReader
 
@@ -46,4 +47,50 @@ def inspect_pdf(data: bytes) -> tuple[str, str]:
     text = text.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "")
     if len(text.strip()) < MIN_TEXT_CHARS:
         return "needs_ocr", ""
+    return "", text
+
+
+_COMMON_WORDS = frozenset(
+    "the of and in to is for that on by with this order court petitioner respondent".split())
+MIN_COMMON_WORDS = 0.08   # share of all words: normal judgments 0.09 to 0.35, broken fonts below 0.07
+MIN_INDIC_CHARS = 0.2
+
+
+def looks_garbled(text: str) -> bool:
+    """True when the text is symbols, or an Indian language in a pre-Unicode font.
+
+    Some PDFs (most of Punjab & Haryana, some of Rajasthan) display correctly but
+    yield text such as `!"#$%&'`. Only OCR can read those. Text that really is in
+    an Indian script is not garbled.
+    """
+    words = text.lower().split()
+    common = sum(w.strip(".,") in _COMMON_WORDS for w in words)
+    if common >= MIN_COMMON_WORDS * len(words):
+        return False
+    indic = len(re.findall(r"[\u0900-\u0dff]", text))
+    return indic < MIN_INDIC_CHARS * len("".join(words))
+
+
+def read_pdf_fast(data: bytes) -> tuple[str, str]:
+    """inspect_pdf with PyMuPDF: 4 to 17 times faster, and it does not split words
+    into letters as pypdf does on many Bombay PDFs. Also reports "garbled_text".
+    """
+    import fitz
+
+    if b"%PDF-" not in data[:1024]:
+        return "bad_format", ""
+    fitz.TOOLS.mupdf_display_errors(False)
+    try:
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            if doc.needs_pass:
+                return "encrypted_pdf", ""
+            text = "\n\n".join(t for t in (page.get_text() for page in doc) if t.strip())
+    except Exception as e:
+        log.debug("  PDF could not be read: %s", e)
+        return ("unreadable_pdf" if b"%%EOF" in data[-2048:] else "truncated_pdf"), ""
+    text = text.encode("utf-8", "ignore").decode("utf-8").replace("\x00", "")
+    if len(text.strip()) < MIN_TEXT_CHARS:
+        return "needs_ocr", ""
+    if looks_garbled(text):
+        return "garbled_text", ""
     return "", text

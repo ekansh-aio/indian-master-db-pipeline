@@ -72,7 +72,7 @@ class StorageIndex:
             except ValueError as e:
                 log.warning("  %s/%s is corrupt (%s), listing the folder instead",
                             root, INVENTORY_FILENAME, e)
-        paths, source = [], "inventory"
+        paths, source, sizes = [], "inventory", None
         if entries:
             paths = [e if e.startswith("year=") else f"year={year}/{e}"
                      for e in entries if e.endswith(ds.suffix)]
@@ -82,9 +82,10 @@ class StorageIndex:
                 log.info("  %s inventory has bare file names, listing the folder", root)
                 entries = None
         if not entries:
-            paths, source = self._list(fs, ds, year), "listing"
+            sizes, source = self._list(fs, ds, year), "listing"
+            paths = list(sizes)
         gone = self._gone(ds, year, known, paths)
-        count = add_history(ds.conn, ds.name, year, paths, source, gone)
+        count = add_history(ds.conn, ds.name, year, paths, source, gone, sizes)
         log.info("  index %s year=%d: %d existing files (from %s)",
                  ds.name, year, count, source)
 
@@ -104,9 +105,10 @@ class StorageIndex:
         return gone
 
     @staticmethod
-    def _list(fs, ds: Dataset, year: int) -> list[str]:
+    def _list(fs, ds: Dataset, year: int) -> dict[str, int]:
+        """{path: size} of the stored files."""
         root = ds.root(year)
-        found = []
+        found = {}
         try:
             for item in fs.get_paths(path=root, recursive=True):
                 if item.is_directory or not item.name.endswith(ds.suffix):
@@ -116,9 +118,10 @@ class StorageIndex:
                 if getattr(item, "content_length", None) == 0:
                     continue  # interrupted upload: not a stored document
                 # The DB always keys paths by "year=Y/...", whatever ADLS calls the dir.
-                found.append(f"year={year}/{item.name[len(root) + 1:]}")
+                found[f"year={year}/{item.name[len(root) + 1:]}"] = \
+                    getattr(item, "content_length", None) or 0
         except ResourceNotFoundError:
-            return []  # nothing stored for this year yet
+            return {}  # nothing stored for this year yet
         return found
 
     # ── DB -> ADLS ─────────────────────────────────────────────────────────────
