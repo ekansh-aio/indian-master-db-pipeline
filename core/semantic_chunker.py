@@ -35,6 +35,7 @@ Changes vs original (v2):
 """
 import re
 import logging
+import threading
 import numpy as np
 import torch
 from typing import List, Dict, Optional, Tuple
@@ -46,6 +47,8 @@ import sys
 from config import CHUNKING_CONFIG
 
 logger = logging.getLogger(__name__)
+
+DOC_SCORE_CHARS = 20000   # far more than the embedding model reads of a document
 
 
 @dataclass
@@ -150,6 +153,7 @@ class SemanticChunker:
         min_sentences_per_chunk: int = 2,
         max_sentences_per_chunk: int = 10,
         min_chunk_size: int = 100,
+        device: Optional[str] = None,
         role_file_path: Optional[str] = None,
         enforce_role_boundaries: bool = True,
         role_change_penalty: float = 0.3,
@@ -169,7 +173,7 @@ class SemanticChunker:
         # .to(device) after the fact does NOT update that attribute, causing
         # encode() to silently run on cuda:0 regardless of what .to() was called with.
         # ----------------------------------------------------------------
-        config_device = CHUNKING_CONFIG.get("device", None)
+        config_device = device if device is not None else CHUNKING_CONFIG.get("device", None)
         available = torch.cuda.device_count()
 
         if config_device:
@@ -197,6 +201,9 @@ class SemanticChunker:
             )
         else:
             logger.info(f"SemanticChunker: using device {self._device}")
+
+        # Pipeline stages 3 and 5 both encode; a tokenizer is not safe to share between threads.
+        self._encode_lock = threading.Lock()
 
         # FIX-H: no ThreadPoolExecutor needed (pool removed)
         self._encode_batch_size = CHUNKING_CONFIG.get("encode_batch_size", 1024)
@@ -238,13 +245,33 @@ class SemanticChunker:
             dim = self.model.get_sentence_embedding_dimension() or 384
             return np.empty((0, dim), dtype=np.float32)
 
-        result = self.model.encode(
-            texts,
-            batch_size=self._encode_batch_size,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-        )
+        with self._encode_lock:
+            result = self.model.encode(
+                texts,
+                batch_size=self._encode_batch_size,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
         return np.asarray(result, dtype=np.float32)
+
+    def score_chunks(self, docs: List[Tuple[str, List[str]]]) -> List[List[float]]:
+        """doc_similarity of every chunk, for a batch of (document text, chunk texts).
+
+        The same score split() gives: cosine between the chunk and its whole document.
+        Top-K selection ranks the chunks of a role by it. All texts go to the GPU in
+        one call. The model reads only the start of a long text, so the document is
+        cut first to spare the tokenizer; the result is the same.
+        """
+        texts = [text[:DOC_SCORE_CHARS] for text, _ in docs]
+        for _, chunk_texts in docs:
+            texts.extend(chunk_texts)
+        embeddings = self.encode_batch(texts)
+        scores, offset = [], len(docs)
+        for i, (_, chunk_texts) in enumerate(docs):
+            own = embeddings[offset: offset + len(chunk_texts)]
+            offset += len(chunk_texts)
+            scores.append([round(self._compute_similarity(e, embeddings[i]), 4) for e in own])
+        return scores
 
     def assemble_chunks_cpu(
         self,
@@ -256,7 +283,7 @@ class SemanticChunker:
         CPU-only: build SemanticChunk objects from pre-computed embeddings.
 
         Returns (chunks, chunk_texts). doc_similarity is left at 0.0 — caller
-        fills it in after encoding chunk_texts via encode_batch().
+        fills it in with score_chunks().
         """
         roles = None
         if self.role_classifier:

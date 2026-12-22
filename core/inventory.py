@@ -2,24 +2,22 @@
 ADLS inventory management for all collections.
 
 Each partition (year or state/year) can have:
-  - _inventory.json     : list of files in that partition (basenames)
+  - _inventory.json     : list of files in that partition
   - _inventory_es.json  : list of doc_ids already uploaded to ES
+
+Judgment pipelines (HC/SC) store relative paths in _inventory.json so files in
+different bench/court subdirs with the same basename stay distinct.
 
 Delta computation:
   delta1 = files in app/ but not yet in processed/ (need chunking)
   delta2 = files in processed/ but not yet in ES (need ES upload)
-
-Usage:
-    app_files  = load_inventory(fetcher, app_inv_path)
-    proc_files = load_inventory(fetcher, proc_inv_path)
-    es_files   = load_inventory(fetcher, es_inv_path)
-
-    delta1, delta2 = compute_deltas(app_files, proc_files, es_files, collection)
 """
 
 import json
 import logging
 from typing import Optional, Set, Tuple
+
+from azure.core.exceptions import ResourceNotFoundError
 
 from core.adls_paths import get_es_inventory_path, get_inventory_path, get_processed_path
 
@@ -76,6 +74,81 @@ def save_inventory(
         log.error("  Failed to save _inventory.json for %s year %d: %s", collection, year, e)
 
 
+def read_inventory(fs, inv_path: str) -> Optional[list]:
+    """Read an inventory file list through an ADLS FileSystemClient.
+
+    Returns None only when the file does not exist. Raises ValueError when it is
+    corrupt, and lets storage errors propagate: callers that write must not
+    mistake "could not read" for "empty".
+    """
+    try:
+        raw = fs.get_file_client(inv_path).download_file().readall()
+    except ResourceNotFoundError:
+        return None
+    inv = json.loads(raw)  # JSONDecodeError is a ValueError
+    if not isinstance(inv, dict) or not isinstance(inv.get("files"), list):
+        raise ValueError("no files list")
+    return inv["files"]
+
+
+def merge_inventory_fs(
+    fs,
+    inv_path: str,
+    new_files: Set[str],
+    collection: str,
+    year,
+    year_dir: str,
+    replace_corrupt: bool = False,
+) -> int:
+    """Union new_files into an existing _inventory.json and write it back.
+
+    Producer-side counterpart to save_inventory: the writers (scraper / S3
+    ingest) own a raw ADLS FileSystemClient rather than an ADLSUploader, and
+    must not clobber files an earlier run put in the partition. Stage B trusts
+    _inventory.json when it exists, so a producer that uploads docs without
+    merging them in leaves them invisible to the rest of the pipeline.
+
+    If the existing inventory cannot be read, nothing is written (unless it is
+    corrupt and replace_corrupt is set). A bare file name is dropped once the
+    same file is listed with its court/bench path.
+
+    Returns the total file count written (0 if nothing was written).
+    """
+    if not new_files:
+        return 0
+
+    try:
+        existing = set(read_inventory(fs, inv_path) or [])
+    except ValueError as e:
+        if not replace_corrupt:
+            log.warning("  inventory %s is corrupt (%s), left unchanged", inv_path, e)
+            return 0
+        log.warning("  inventory %s is corrupt (%s), replacing it", inv_path, e)
+        existing = set()
+    except Exception as e:
+        log.warning("  inventory %s could not be read (%s), left unchanged", inv_path, e)
+        return 0
+
+    merged = existing | set(new_files)
+    pathed = {f.rsplit("/", 1)[-1] for f in merged if "/" in f}
+    merged = {f for f in merged if "/" in f or f not in pathed}
+    payload = json.dumps({
+        "collection": collection,
+        "year": year,
+        "path": year_dir,
+        "files": sorted(merged),
+        "file_count": len(merged),
+    }, ensure_ascii=False).encode("utf-8")
+    try:
+        fs.get_file_client(inv_path).upload_data(payload, overwrite=True)
+        log.info("  inventory %s year=%s: %d files (+%d new) -> %s",
+                 collection, year, len(merged), len(merged - existing), inv_path)
+        return len(merged)
+    except Exception as e:
+        log.warning("  inventory %s year=%s write failed: %s", collection, year, e)
+        return 0
+
+
 # ---------------------------------------------------------------------------
 # ES inventory
 # ---------------------------------------------------------------------------
@@ -122,22 +195,20 @@ def compute_deltas(
     proc_files: set,
     es_files: set,
     collection: str,
+    year: Optional[int] = None,
 ) -> Tuple[set, set]:
     """Compute the two deltas for incremental processing.
 
-    delta1: files in app/ that are NOT yet in processed/ (need full pipeline).
-    delta2: files in processed/ that are NOT yet in ES (need ES upload only).
-
-    The mapping from app basename to processed basename:
-      - HC/SC: "abc.json" → "abc_all_chunks.json"
-      - Acts:  "CA_123.json" → "CA_123.json" (same basename, processed has chunks field)
+    For HC/SC, app_files and proc_files must both use matching relative paths
+    from the year root (for example court=X/bench=Y/doc.json). This avoids
+    collisions across bench directories and keeps resume accurate.
     """
     if collection in ("hc", "sc"):
         def app_to_proc(bn):
             return bn.replace(".json", "_all_chunks.json")
 
         def proc_to_doc_id(bn):
-            return bn.replace("_all_chunks.json", "")
+            return bn.rsplit("/", 1)[-1].replace("_all_chunks.json", "")
     else:
         def app_to_proc(bn):
             return bn  # acts use the same filename

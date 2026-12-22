@@ -33,6 +33,8 @@ adls_size_result.txt
 # Scrape temp state
 captcha-failures/
 captcha-tmp/
+pipelines/scrape/hc/assets/captcha.onnx
+pipelines/scrape/sc/assets/captcha.onnx
 
 # SQLite upload/scrape trackers (runtime state, never commit)
 *.db
@@ -44,3 +46,7 @@ final_model/
 
 # ADLS backfill checkpoint
 pipelines/pdf_content_type_fix_checkpoint.db
+*.db.lock
+
+# Local resume state
+pipeline_progress/

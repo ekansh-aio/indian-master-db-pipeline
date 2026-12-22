@@ -23,12 +23,12 @@ sentence-transformers
 # accelerate
 huggingface_hub
 
-# HC ingest pipeline (pipelines/hc/ingest.py)
+# HC ingest pipeline (pipelines/legacy/hc/ingest.py)
 pypdf           # PDF text extraction
 pandas          # parquet metadata reading
 pyarrow         # pandas parquet backend
 
-# HC scraper (pipelines/hc/scrape/) — eCourts portal → ADLS
+# HC scraper (pipelines/scrape/hc/) — eCourts portal → ADLS
 # Requires: indian-high-court-judgments repo checked out (SCRAPER_REPO env var)
 pypdf           # PDF text extraction (used by scraper + ingest)
 requests        # HTTP client for eCourts portal
@@ -38,7 +38,15 @@ onnx            # CAPTCHA model format validation
 onnxruntime     # CAPTCHA model inference
 pillow          # image preprocessing for CAPTCHA solver
 
+pymupdf         # import as fitz — PDF text extraction (Acts processing)
+
+# Acts OCR and translation (pipeline/process_*_acts.py); versions not verified
+# pdf2image     # needs the poppler binaries
+# pytesseract   # Central Acts OCR; needs the tesseract binary
+# surya-ocr     # State Acts OCR
+# langdetect    # State Acts language detection
+# IndicTransToolkit   # State Acts translation (IndicTrans2)
+
 # Optional GPU OCR (uncomment as needed)
-# pymupdf       # or: pip install pymupdf  (fitz — page-to-image for OCR)
 # rapidocr-paddle paddlepaddle-gpu   # RapidOCR backend
 # easyocr                            # EasyOCR backend

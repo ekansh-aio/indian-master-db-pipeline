@@ -128,6 +128,34 @@ PIPELINE_CONFIG = {
 }
 
 # ========================================
+# BATCH SIZES (device-dependent)
+# ========================================
+def batch_defaults(gpu: bool = True) -> dict:
+    """Stage-B batch sizes scaled to the device actually in use.
+
+    The GPU numbers assume an A100-class card: they buffer tens of thousands of
+    sentences before a single embedding call. On CPU that buffering means the
+    pipeline produces nothing for over an hour, so the CPU path uses batches
+    small enough to flush continuously. Env vars still override either one.
+
+    `gpu` is the pipeline's --no-gpu flag, which is True by default even on a
+    machine with no CUDA, so the actual device has to be probed.
+    """
+    on_gpu = False
+    if gpu:
+        try:
+            import torch
+            on_gpu = torch.cuda.is_available()
+        except Exception:
+            on_gpu = False
+    if on_gpu:
+        return {"device": "cuda", "SENT_BATCH": 40000, "CHUNK_BATCH": 20000,
+                "UPLOAD_BATCH_SIZE": 512, "ASSEMBLE_WORKERS": 256, "IO_WORKERS": 64}
+    return {"device": "cpu", "SENT_BATCH": 2000, "CHUNK_BATCH": 500,
+            "UPLOAD_BATCH_SIZE": 16, "ASSEMBLE_WORKERS": 32, "IO_WORKERS": 16}
+
+
+# ========================================
 # VALIDATION
 # ========================================
 def validate_config():
