@@ -16,15 +16,19 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Callable, Collection, Dict, List
 from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
-PAGE_SIZE = 200
+PAGE_SIZE = 100           # the most the India Code API gives
 PAGE_TRIES = 3            # per listing page; each failure already waits in _get()
 MAX_BAD_PAGES = 3         # failed or empty pages in a row before the walk ends
 STATUS_FILE = "scrape_status.json"
+
+
+class NeedsReview(Exception):
+    """It is unclear whether we already have the act. A person has to decide."""
 
 
 def handle_of(act_url: str) -> str:
@@ -103,6 +107,8 @@ def walk_acts(
     page_delay: float = 12,
     act_delay: float = 2,
     pdf_delay: float = 6,
+    expected: Callable = lambda: None,   # -> how many acts the listing says it has
+    no_pdf: Collection[str] = (),        # handles of acts whose PDF is not needed
 ) -> Dict:
     """Walk the listing to its end. Returns the status, also saved as STATUS_FILE."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -120,6 +126,7 @@ def walk_acts(
 
     status = {"complete": False, "listed": 0, "new_acts": 0, "new_pdfs": 0,
               "failed_pages": [], "failed_acts": [], "failed_pdfs": [],
+              "needs_review": [],
               "note": "the scrape has not finished",
               "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "finished_at": ""}
     _write_status(out_dir, status)
@@ -159,7 +166,12 @@ def walk_acts(
                 continue
             listed.add(handle)
             if handle not in known:
-                meta = act_page(url)
+                try:
+                    meta = act_page(url)
+                except NeedsReview as e:
+                    log.error("Not saved, check by hand: %s %s", url, e)
+                    status["needs_review"].append({"url": url, "why": str(e)})
+                    continue
                 time.sleep(act_delay)
                 if meta is None:
                     log.error("Act page could not be read: %s", url)
@@ -173,7 +185,8 @@ def walk_acts(
                          meta["act_name"][:70], meta.get("year") or "?",
                          "yes" if meta.get("pdf_url") else "no")
             meta, pdf_name = known[handle]
-            if metadata_only or not meta.get("pdf_url") or have_pdf(out_dir / pdf_name):
+            if (metadata_only or handle in no_pdf or not meta.get("pdf_url")
+                    or have_pdf(out_dir / pdf_name)):
                 continue
             if fetch_pdf(meta["pdf_url"], out_dir / pdf_name):
                 status["new_pdfs"] += 1
@@ -191,17 +204,22 @@ def walk_acts(
         status["note"] = "the listing showed no acts at all: the site is down or has changed"
     elif start_offset and not status["note"]:
         status["note"] = f"started at offset {start_offset}, not at the beginning"
+    elif not status["note"] and expected() is not None and len(listed) < expected():
+        status["note"] = f"the listing has {expected()} acts, but only {len(listed)} were seen"
     status["complete"] = not (status["failed_pages"] or status["failed_acts"]
-                              or status["failed_pdfs"] or status["note"])
+                              or status["failed_pdfs"] or status["needs_review"]
+                              or status["note"])
     status["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     _write_status(out_dir, status)
     log.info("Listed=%d  new acts=%d  new PDFs=%d", status["listed"], status["new_acts"],
              status["new_pdfs"])
     if not status["complete"]:
-        log.error("INCOMPLETE: %d list page(s), %d act(s) and %d PDF(s) missing. %s "
+        log.error("INCOMPLETE: %d list page(s), %d act(s) and %d PDF(s) missing, "
+                  "%d act(s) to check by hand. %s "
                   "Details in %s; run the scrape again to fetch them.",
                   len(status["failed_pages"]), len(status["failed_acts"]),
-                  len(status["failed_pdfs"]), status["note"], out_dir / STATUS_FILE)
+                  len(status["failed_pdfs"]), len(status["needs_review"]), status["note"],
+                  out_dir / STATUS_FILE)
     return status
 
 

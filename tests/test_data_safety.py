@@ -180,7 +180,7 @@ class WalkTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        self.pages = {o: ([self.url(o + i) for i in range(3)], o < 400) for o in (0, 200, 400)}
+        self.pages = {o: ([self.url(o + i) for i in range(3)], o < 200) for o in (0, 100, 200)}
         self.broken: set = set()     # offsets, URLs and PDF links that fail
         self.act_fetches: list = []
         nap = patch.object(acts_scrape.time, "sleep")
@@ -214,12 +214,12 @@ class WalkTests(unittest.TestCase):
         return json.loads((self.dir / acts_scrape.STATUS_FILE).read_text(encoding="utf-8"))
 
     def test_gaps_are_recorded_and_the_next_run_fills_only_them(self):
-        self.broken = {200, self.url(1), "pdf/123456789/402"}
+        self.broken = {100, self.url(1), "pdf/123456789/202"}
         first = self.walk()
         self.assertFalse(first["complete"])
-        self.assertEqual(first["failed_pages"], [200])
+        self.assertEqual(first["failed_pages"], [100])
         self.assertEqual(first["failed_acts"], [self.url(1)])
-        self.assertEqual(first["failed_pdfs"], ["pdf/123456789/402"])
+        self.assertEqual(first["failed_pdfs"], ["pdf/123456789/202"])
         self.assertEqual(self.saved(), first)
         self.broken = set()
         second = self.walk()

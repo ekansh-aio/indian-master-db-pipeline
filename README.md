@@ -186,6 +186,7 @@ All credentials live in `.env` (never committed). Required variables:
 ```
 ADLS_ACCOUNT_NAME / ADLS_ACCOUNT_KEY / ADLS_CONTAINER_NAME
 ES_URL / ES_API_KEY
+APISETU_CLIENT_ID / APISETU_API_KEY    # acts scrapers only, see pipelines/README.md
 ```
 
 See `.env` for the full list including GPU parallelism tuning.

@@ -96,9 +96,31 @@ Note: SC uses bare year directories (`1950/`), not `year=1950/` like HC.
 
 ## Acts: scraping and the live indexes
 
-**The acts scrapers do not work at the moment.** `www.indiacode.nic.in` now redirects to a rebuilt
-site, `indiacode.gov.in` (seen 21 December 2026), where the old listing pages and act IDs do not
-exist. The scrapers report this and exit with code 1. Acts already stored are not affected.
+**The scrapers need an API key.** India Code moved to `indiacode.gov.in` in July 2026. Its terms
+forbid automated access without written permission, so the scrapers use its official API on API
+Setu (`core/indiacode_api.py`). Without a key they stop before asking for anything. To get one
+(guide: `indiacode.gov.in/info/api-access`):
+
+1. Ask the Legislative Department, Ministry of Law and Justice, for an authorisation letter for
+   the IndiaCode APIs. Describe the real use, including commercial use and storing the acts: the
+   site's copyright policy requires permission for both.
+2. Create an account on `apisetu.gov.in`, choose Consume APIs, then "APIs on API Setu", and
+   describe the use case.
+3. Subscribe to all 15 IndiaCode APIs of the Legislative Department and upload the letter.
+4. After approval, create a key and put `APISETU_CLIENT_ID` and `APISETU_API_KEY` in `.env`.
+
+One question to ask the department: the documented calls do not say which PDF belongs to an act.
+The scraper asks for it with DSpace's `embed=bundles/bitstreams`, and stops with a clear message if
+API Setu does not support that.
+
+The scraper has been tested against a fake API only (API Setu has no sandbox for IndiaCode yet). Start with
+`scrape.py --states goa --metadata-only` and check `scrape_status.json`.
+
+**Act IDs.** The new site gave every act a new ID. The scraper reads the metadata of the acts in
+ADLS and keeps the old ID of each act it recognises by number, year, title and PDF name; the PDFs
+of acts already processed are not downloaded. When it is unclear whether an act is new, the act is
+not saved but listed under `needs_review`. Decide in `review.json` in the output folder:
+`{"123456789/600002": "new"}` saves it, `"same"` leaves it out.
 
 - Every scrape writes `scrape_status.json` beside `metadata.jsonl`: `complete`, and each list page,
   act and PDF it could not get. An incomplete scrape exits with code 1.
@@ -122,7 +144,7 @@ python pipelines/scrape/central_acts/run.py --stage es --recreate-index
 ```
 
 **Data flow:**
-indiacode.nic.in → download PDFs locally → PyMuPDF extract (Tesseract OCR fallback)
+India Code API → download PDFs locally → PyMuPDF extract (Tesseract OCR fallback)
 → semantic chunk + embed
 → ADLS `processed/central_acts/{Y}/{doc_id}.json`
 → ES `central_acts`
@@ -158,7 +180,7 @@ python pipelines/scrape/state_acts/run.py --stage es --all-states
 ```
 
 **Data flow:**
-indiacode.nic.in (36 states/UTs) → download PDFs locally
+India Code API (36 states/UTs) → download PDFs locally
 → Surya OCR (image PDFs) + IndicTrans2 translation (non-English)
 → semantic chunk + embed
 → ADLS `state_acts/processed/state={S}/year={Y}/{doc_id}.json`

@@ -1,5 +1,5 @@
 """
-Central Acts Scraper — downloads PDFs + metadata from indiacode.nic.in.
+Central Acts Scraper — downloads PDFs + metadata from the India Code API.
 
 Callable standalone or via run.py:
     python pipelines/scrape/central_acts/scrape.py [--output-dir central_acts_pdfs] [--metadata-only]

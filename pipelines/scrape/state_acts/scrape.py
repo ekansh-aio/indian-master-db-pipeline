@@ -1,5 +1,5 @@
 """
-State Acts Scraper — downloads PDFs + metadata from indiacode.nic.in per state.
+State Acts Scraper — downloads PDFs + metadata from the India Code API per state.
 
 Callable standalone or via run.py:
     python pipelines/scrape/state_acts/scrape.py --states karnataka,delhi
