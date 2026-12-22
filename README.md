@@ -1,6 +1,6 @@
 # India Legal Data Pipeline
 
-Collects Indian legal documents from the official portals, stores them in Azure Data Lake Storage
+Collects Indian court judgments (High Court and Supreme Court) from the official portals, stores them in Azure Data Lake Storage
 (ADLS), chunks and embeds them, and indexes them into a self-hosted Elasticsearch cluster.
 
 ## Pipelines
@@ -12,9 +12,9 @@ Judgments run in two stages: **scrape** (eCourts → ADLS `pdf/` + `app/`) and *
 |---|---|---|---|
 | HC | `pipelines/scrape/hc/run.py` (eCourts) | `pipelines/process/hc.py` | `hc_judgements` |
 | SC | `pipelines/scrape/sc/run.py` (stored PDFs, local PDFs, or `scr.sci.gov.in` via `--source mine`; see [its README](pipelines/scrape/sc/README.md)) | `pipelines/process/sc.py` | `sc_judgements` |
-| Central Acts | `pipelines/scrape/central_acts/run.py` (indiacode; scrape + process + ES in one; processing: GPU, or `--no-gpu`) | — | `central_acts` |
-| State Acts | `pipelines/scrape/state_acts/run.py` (indiacode; scrape + process + ES in one; processing: GPU, or `--no-gpu`) | — | `state_acts` |
-| Legal Dictionary | one-time migration: `pipelines/legal_dictionary/run.py` | — | `legal_dictionary` |
+
+Central Acts, State Acts and the Legal Dictionary migration live in a separate repository
+(`indian-acts-pipeline`).
 
 **Deprecated:** the S3 batch upload pipeline in `pipelines/legacy/` is kept for reference only. Its
 scripts refuse to run.
@@ -39,9 +39,6 @@ python pipelines/process/sc.py --year-range 2025 2026
 # SC: from the website; batches of 20 downloads, 5-minute cooldown with chunking
 python pipelines/scrape/sc/run.py --source mine --start-date 2025-10-01 --end-date 2025-10-31
 
-# Acts: add --no-gpu without a GPU; see pipelines/README.md for what gets deferred
-python pipelines/scrape/central_acts/run.py
-python pipelines/scrape/state_acts/run.py --all-states
 ```
 
 Give `--start-date` for a backfill. Without it, each court resumes from its saved cursor, so
@@ -150,17 +147,13 @@ already downloaded. Once the models are cached, set `HF_HUB_OFFLINE=1`.
 ```
 masdb_pipeline-ind/
 ├── pipelines/
-│   ├── scrape/                 # Source = eCourts / indiacode portals
+│   ├── scrape/                 # Source = eCourts portals
 │   │   ├── hc/  run.py, downloader.py, session.py, pacer.py, tracker.py, storage_index.py, assets/
-│   │   ├── sc/  run.py, ingest.py, source.py, local_sources.py, my_source.py
-│   │   ├── central_acts/  run.py, scrape.py, process.py
-│   │   └── state_acts/    run.py, scrape.py, process.py
+│   │   └── sc/  run.py, ingest.py, source.py, local_sources.py, my_source.py
 │   ├── process/                # Stage B
 │   │   ├── hc.py               # app/ → processed/ → ES (hc_judgements)
 │   │   └── sc.py               # app/ → processed/ → ES (sc_judgements)
-│   ├── legacy/                 # DEPRECATED S3 pipeline, reference only
-│   └── legal_dictionary/       # One-time Azure AI Search → ES migration
-├── pipeline/               # Acts scrape + process scripts, called from pipelines/scrape/*_acts/
+│   └── legacy/                 # DEPRECATED S3 pipeline, reference only
 ├── core/                   # Shared infrastructure
 ├── schemas/                # Elasticsearch index mappings (one per collection)
 ├── utils/                  # Small shared utilities

@@ -1,7 +1,7 @@
 # pipelines/
 
-Layout: `scrape/` (eCourts / indiacode source), `process/` (app/ to ES stage for judgments),
-`legal_dictionary/` (one-time migration), `legacy/` (deprecated S3 pipeline, reference only;
+Layout: `scrape/` (eCourts source), `process/` (app/ to ES stage for judgments),
+`legacy/` (deprecated S3 pipeline, reference only;
 its scripts refuse to run). See the root README for options, resume and failure handling.
 
 ## HC — High Court Judgments
@@ -136,107 +136,3 @@ python pipelines/process/sc.py --stage chunk --year-range 2020 2026
 ADLS `app/Supreme_Court_Judgements/{Y}/{file}.json` → ... → ES `sc_judgements`
 
 Note: SC uses bare year directories (`1950/`), not `year=1950/` like HC.
-
-## Acts: scraping and the live indexes
-
-**The acts scrapers do not work at the moment.** `www.indiacode.nic.in` now redirects to a rebuilt
-site, `indiacode.gov.in` (seen 21 December 2026), where the old listing pages and act IDs do not
-exist. The scrapers report this and exit with code 1. Acts already stored are not affected.
-
-- Every scrape writes `scrape_status.json` beside `metadata.jsonl`: `complete`, and each list page,
-  act and PDF it could not get. An incomplete scrape exits with code 1.
-- Run the scrape again to fill the gaps. Acts already listed in `metadata.jsonl` are not fetched
-  again; new acts and missing PDFs are.
-- The ES stage uploads whatever the index lacks, by asking the index itself. Acts it could not
-  read or upload are counted, and `run.py` then exits with code 1.
-- **The live indexes are never deleted.** `--recreate-index` fills a new index,
-  `<name>_rebuild_<time>`, and compares it with the live one. Pointing the product at it is a
-  manual step. For State Acts it needs `--all-states`.
-
-## Central Acts
-
-```bash
-python pipelines/scrape/central_acts/run.py                     # full: scrape + process + ES
-python pipelines/scrape/central_acts/run.py --stage scrape
-python pipelines/scrape/central_acts/run.py --stage process
-python pipelines/scrape/central_acts/run.py --stage process --no-gpu
-python pipelines/scrape/central_acts/run.py --stage es
-python pipelines/scrape/central_acts/run.py --stage es --recreate-index
-```
-
-**Data flow:**
-indiacode.nic.in → download PDFs locally → PyMuPDF extract (Tesseract OCR fallback)
-→ semantic chunk + embed
-→ ADLS `processed/central_acts/{Y}/{doc_id}.json`
-→ ES `central_acts`
-
-PDFs are not stored in ADLS. Processing uploads `app/central_acts/` (text) and
-`processed/central_acts/` (chunks).
-
-The scrape and process code is in `pipeline/`.
-
-**Process stage**
-
-- Acts already in `processed/central_acts/` are skipped. Storage is the record; no local progress
-  file is read. `--no-resume` reprocesses and overwrites them.
-- An act is **deferred** (nothing is stored, a later run tries again) when a listed PDF is not
-  downloaded, the PDF cannot be opened or has no pages, it needs OCR that is unavailable or
-  fails, or the new result has no chunks and a copy is already stored.
-- A metadata-only document is stored only when no PDF is listed, or the text layer is too short.
-  A short scanned act that OCR cannot read stays deferred.
-- Needs a CUDA GPU, or `--no-gpu`.
-- OCR needs `pytesseract`, `pdf2image`, and the tesseract and poppler binaries.
-- Process after scraping has finished. PDFs left truncated by scrapes before December 2026 are
-  not downloaded again; delete them first.
-
-## State Acts
-
-```bash
-python pipelines/scrape/state_acts/run.py --all-states               # all 36 states
-python pipelines/scrape/state_acts/run.py --states karnataka,delhi   # specific states
-python pipelines/scrape/state_acts/run.py --stage scrape --all-states
-python pipelines/scrape/state_acts/run.py --stage process --all-states --gpu-workers 8
-python pipelines/scrape/state_acts/run.py --stage process --states goa --no-gpu
-python pipelines/scrape/state_acts/run.py --stage es --all-states
-```
-
-**Data flow:**
-indiacode.nic.in (36 states/UTs) → download PDFs locally
-→ Surya OCR (image PDFs) + IndicTrans2 translation (non-English)
-→ semantic chunk + embed
-→ ADLS `state_acts/processed/state={S}/year={Y}/{doc_id}.json`
-→ ES `state_acts`
-
-Processing uses a GPU queue scheduler: states are assigned round-robin across `--gpu-workers` GPUs (default 8). Each GPU processes one state at a time.
-
-PDFs are not stored in ADLS. The scrape and process code is in `pipeline/`.
-
-**Process stage**
-
-- Acts already in `state_acts/processed/` are skipped. Storage is the record; no local progress
-  file is read. `--no-resume` reprocesses and overwrites them.
-- An act is **deferred** (nothing is stored, a later run tries again) when a listed PDF is not
-  downloaded, the PDF cannot be opened or has no pages, it needs OCR or translation that is
-  unavailable or fails, it is in a non-Latin script whose language is not identified, or the new
-  result has no chunks and a copy is already stored.
-- Needs a CUDA GPU, or `--no-gpu` (one state at a time).
-- OCR needs `surya-ocr` and `pdf2image`; translation needs `IndicTransToolkit` and
-  `langdetect`. Without them, acts that need them are deferred.
-- `run.py` waits 15 minutes for new metadata before it finishes each state. It shows each state's
-  counts; the reason for each deferred act is in `process_state_acts.log`.
-- Process after scraping has finished. An act whose PDF is still downloading is deferred.
-
-## Legal Dictionary
-
-```bash
-python pipelines/legal_dictionary/run.py
-python pipelines/legal_dictionary/run.py --recreate-index   # refused while the index holds documents
-python pipelines/legal_dictionary/run.py --no-resume
-```
-
-**Data flow:**
-Azure AI Search `legal-dictionary-index-india` (~5,014 terms)
-→ embed definition text → ES `legal_dictionary`
-
-This is a one-time migration from AI Search, not an ongoing ingestion pipeline.
-Resume is tracked locally in `pipeline_progress/done_ids_legal_dictionary.jsonl`.

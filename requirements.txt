@@ -38,14 +38,7 @@ onnx            # CAPTCHA model format validation
 onnxruntime     # CAPTCHA model inference
 pillow          # image preprocessing for CAPTCHA solver
 
-pymupdf         # import as fitz — PDF text extraction (Acts processing)
-
-# Acts OCR and translation (pipeline/process_*_acts.py); versions not verified
-# pdf2image     # needs the poppler binaries
-# pytesseract   # Central Acts OCR; needs the tesseract binary
-# surya-ocr     # State Acts OCR
-# langdetect    # State Acts language detection
-# IndicTransToolkit   # State Acts translation (IndicTrans2)
+pymupdf         # import as fitz — PDF text extraction
 
 # Optional GPU OCR (uncomment as needed)
 # rapidocr-paddle paddlepaddle-gpu   # RapidOCR backend
